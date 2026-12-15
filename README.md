@@ -12,7 +12,7 @@ MIT-only**. Preserve both license files and the runtime notices in `licenses/`.
 
 ## Run
 
-Version 0.3.18 supports context window configuration, local archives,
+Version 0.3.19 supports context window configuration, local archives,
 memo restoration and in-turn reminders. The native bridge is read-only.
 
 On Windows, minimizing the window or clicking **×** hides it in the
@@ -113,6 +113,24 @@ If the live Desktop endpoint is unavailable, the GUI and management
 counter may show a separately timestamped last recorded usage from a
 complete token_count event in the last 2 MiB of a plain rollout. It
 appears as last_recorded with available=false. The counter itself only reports measurements. A compacted event invalidates an older reading.
+
+## Desktop updates
+
+Open **Обновления** in the desktop window to check GitHub, read release
+notes or turn off the daily check. Only the GUI checks automatically.
+The check fetches public release metadata and stores the last result locally.
+It sends no chat contents, queue items, tokens or local paths.
+
+Windows x64 portable packages support **Установить** after confirmation.
+Finish active work first. Keeper checks stable releases. The updater downloads only its own
+project's Windows ZIP and compares its SHA-256 with GitHub's release metadata.
+This relies on GitHub and the publisher account, without an independent
+signature. It checks the package contents and runs isolated GUI and MCP
+startup checks. On an installation error it attempts to restore the previous
+program files. A power outage or forced termination can interrupt rollback.
+User data and settings are outside the package. Restart the GUI and the
+MCP connection after a successful update. Source installations and Linux
+use the release page for manual installation.
 
 ## Archive storage
 

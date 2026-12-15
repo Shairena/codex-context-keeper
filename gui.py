@@ -15,6 +15,7 @@ from native import ContextSettings, Rpc, parse_limit
 from hooks import command, configured_hook, install_hook, remove_hook, runtime_hook_status, warning_hook_status
 from context_warnings import ContextWarnings, load_warning_state, counter_text
 from version import VERSION
+from update_ui import UpdateButton
 from platform_support import hook_executable, open_document
 
 
@@ -206,7 +207,7 @@ class Application(tk.Tk):
         if self.source_config_error:
             def disable_unknown_source(widget):
                 for child in widget.winfo_children():
-                    if isinstance(child, (ttk.Button, ttk.Checkbutton)) and child is not self.source_picker:
+                    if isinstance(child, (ttk.Button, ttk.Checkbutton)) and child not in (self.source_picker, self.updates):
                         child.state(['disabled'])
                     disable_unknown_source(child)
             disable_unknown_source(self)
@@ -257,6 +258,10 @@ class Application(tk.Tk):
             command=lambda: self.guard(self.choose_source, source_repair=True))
         self.source_picker.pack(side='left')
         ttk.Button(source_actions, text='Проверить базу', command=lambda: self.guard(self.refresh)).pack(side='left', padx=8)
+        self.updates = UpdateButton(source_actions, self, self.store.root,
+            lambda: not (self.pending_close or self.busy or self.selecting_source
+                         or self.pending_native_read is not None), smoke=self.smoke)
+        self.updates.pack(side='right', padx=(6, 0))
         ttk.Button(source_actions, text='Архиватор…', command=lambda: self.guard(self.archive_dialog)).pack(side='right')
         self.source_label = ttk.Label(source, textvariable=self.source_info, anchor='w')
         self.source_label.pack(fill='x')
@@ -463,6 +468,9 @@ class Application(tk.Tk):
         return False
 
     def request_close(self):
+        if self.updates.installing:
+            self.updates.open()
+            return
         self.stop_dispatch.set()
         self.warning_refresh.set()
         if not self.smoke:
@@ -519,7 +527,7 @@ class Application(tk.Tk):
             self.status.set('Не удалось сохранить размер окна: ' + str(exc))
 
     def run(self, fn, done=None):
-        if self.busy:
+        if self.busy or self.updates.installing:
             self.status.set('Дождитесь завершения текущей операции.')
             return
         self.busy = True
@@ -902,7 +910,7 @@ class Application(tk.Tk):
         self.run(lambda: self.store.connect_selected(ids, progress=self.report_progress, new_only=True), done)
 
     def periodic(self):
-        if not self.busy and not self.selecting_source:
+        if not self.busy and not self.selecting_source and not self.updates.installing:
             self.refresh()
             if not self.source_error and self.store.connected_chats():
                 self.sync_all()

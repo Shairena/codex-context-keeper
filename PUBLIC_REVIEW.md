@@ -1,4 +1,4 @@
-# Public release 0.3.18 installation checks
+# Public release 0.3.19 installation checks
 
 Use a fresh writable folder when trying the app for the first time.
 Keep the licenses and runtime notices with the binaries.

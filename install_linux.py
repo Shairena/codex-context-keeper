@@ -17,7 +17,7 @@ from version import VERSION
 
 RUNTIME_FILES = ('main.py', 'core.py', 'gui.py', 'native.py', 'native_driver.py',
     'platform_support.py', 'hooks.py', 'mcp_server.py',
-    'management_mcp.py', 'context_warnings.py', 'version.py', 'LICENSE', 'README.md',
+    'management_mcp.py', 'context_warnings.py', 'desktop_updates.py', 'update_ui.py', 'version.py', 'LICENSE', 'README.md',
     'PUBLIC_REVIEW.md', 'LINUX.md', 'VM_HANDOFF.md', 'bridge/REFERENCE-LICENSE.txt')
 
 
