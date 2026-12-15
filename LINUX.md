@@ -7,10 +7,9 @@ are not a Debian runtime pass. No system upgrade or compaction is required.
 
 ## Install as the desktop user
 
-Download `ContextKeeper-0.3.8-linux-x64.tar.gz` from this repository's v0.3.8
-release, rather than GitHub's automatic source-code zip. Extract it in a writable
-working directory. The Linux archive includes Python source and a self-contained
-Linux native bridge; Python/Tkinter are supplied by Debian, not bundled.
+Build the native helper from the same source revision using the instructions
+below. Keep the resulting dist directory inside the checkout. Older release
+packages contain older Python sources and helpers.
 
 Install prerequisites using the VM's normal administrator process:
 
@@ -44,13 +43,14 @@ verified display; `--verify-gui` runs an isolated temporary GUI smoke.
 
 ## Verify the active Codex chat
 
-The management server must advertise seven tools and version0.3.8. Reload its
+The management server must advertise the installed version and the
+`append_chat_note` and `save_chat_memo` tools. Reload its
 MCP entry in the current client if necessary. Verify actual tool availability in
 the chat; standalone handshake success alone does not establish that binding.
 
 Connect only the explicitly selected chat ID. A connection enables the
-preservation/reminder switches. Both compaction permissions remain off and
-require separate per-chat opt-in. Do not
+preservation/reminder switches. Trust UserPromptSubmit, PostToolUse and
+SessionStart through Codex for in-turn reminders and restoration. Do not
 connect unrelated VM chats as an installation side effect.
 
 Call `get_context_status` for the selected registered ID and record whether the
@@ -87,12 +87,8 @@ With a .NET9 SDK matching the target environment:
 python3 -m venv .buildenv
 .buildenv/bin/python -m pip install -r requirements.txt
 python3 build_linux.py --runtime linux-x64 --output dist
-.buildenv/bin/python -m unittest discover
 ```
 
-Run GUI tests in the desktop session or under `xvfb-run` if explicitly installing
-a disposable test display. The Windows PowerShell parser test is Windows-only;
-the Linux suite has a real POSIX argv equivalent and a synthetic Unix-socket
-counter check when `dist/ContextKeeperBridge` is present. For ARM64, build with
-`--runtime linux-arm64`; the installer verifies the ELF matches the running architecture.
-The prebuilt release asset is x64.
+For ARM64, build with `--runtime linux-arm64`. The installer verifies
+that the ELF architecture matches the running machine. Continue with
+the installation commands above after building.

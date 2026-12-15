@@ -16,7 +16,7 @@ import time
 from version import VERSION
 
 RUNTIME_FILES = ('main.py', 'core.py', 'gui.py', 'native.py', 'native_driver.py',
-    'platform_support.py', 'hooks.py', 'compaction.py', 'mcp_server.py',
+    'platform_support.py', 'hooks.py', 'mcp_server.py',
     'management_mcp.py', 'context_warnings.py', 'version.py', 'LICENSE', 'README.md',
     'PUBLIC_REVIEW.md', 'LINUX.md', 'VM_HANDOFF.md', 'bridge/REFERENCE-LICENSE.txt')
 
@@ -40,11 +40,16 @@ def self_check(python, app, *, gui=False):
         result = subprocess.run([*argv, '--mcp-management'], input=''.join(json.dumps(r) + '\n' for r in requests),
             capture_output=True, text=True, encoding='utf-8', timeout=20, check=True)
         replies = [json.loads(line)['result'] for line in result.stdout.splitlines()]
-        if replies[0]['serverInfo']['version'] != VERSION or len(replies[1]['tools']) != 7:
+        tools = replies[1]['tools']
+        expected = {'list_available_chats', 'list_connected_chats', 'connect_chats', 'disconnect_chats',
+            'organize_archives', 'archive_storage', 'get_context_status', 'configure_context_warnings',
+            'append_chat_note', 'save_chat_memo'}
+        if (replies[0]['serverInfo']['version'] != VERSION or len(tools) != len(expected)
+                or {tool['name'] for tool in tools} != expected):
             raise ValueError('Installed MCP version/tool contract does not match the release')
         if gui:
             subprocess.run([*argv, '--smoke-ui'], timeout=20, check=True)
-        return {'stdio_handshake': True, 'tools': 7, 'gui_smoke': gui,
+        return {'stdio_handshake': True, 'tools': len(tools), 'gui_smoke': gui,
             'active_chat_tool_visibility': 'must be checked by the calling Codex chat after MCP reload'}
 
 

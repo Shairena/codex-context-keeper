@@ -10,12 +10,87 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog, filedialog
-from core import KEYS, Store, TranscriptUnavailable, atomic, lock, read_json, write_json, transcript_path
+from core import KEYS, Store, TranscriptUnavailable, atomic, committed_view, lock, read_json, write_json, transcript_path
 from native import ContextSettings, Rpc, parse_limit
-from hooks import command, configured_hook, install_hook, remove_hook, runtime_hook_status
+from hooks import command, configured_hook, install_hook, remove_hook, runtime_hook_status, warning_hook_status
 from context_warnings import ContextWarnings, load_warning_state, counter_text
 from version import VERSION
 from platform_support import hook_executable, open_document
+
+
+def bind_tree_click(tree, callback):
+    """Only plain clicks that start and finish in the same cell can change settings."""
+    pressed = None
+
+    def cell(event):
+        if event.state & 0x0005 or 'indicator' in tree.identify('element', event.x, event.y):
+            return None  # Ctrl/Shift belong to selection, arrows belong to expansion.
+        row = tree.identify_row(event.y)
+        return (row, tree.identify_column(event.x)) if row else None
+
+    def press(event):
+        nonlocal pressed
+        pressed = cell(event)
+
+    def release(event):
+        nonlocal pressed
+        start, pressed = pressed, None
+        if start is not None and start == cell(event):
+            callback(event)
+
+    tree.bind('<ButtonPress-1>', press)
+    tree.bind('<ButtonRelease-1>', release)
+
+
+def settings_page(notebook, title):
+    """Keep long forms accessible at larger display scales."""
+    page = ttk.Frame(notebook)
+    notebook.add(page, text=title)
+    canvas = tk.Canvas(page, highlightthickness=0, borderwidth=0, yscrollincrement=24)
+    scroll = ttk.Scrollbar(page, orient='vertical', command=canvas.yview)
+    canvas.configure(yscrollcommand=scroll.set)
+    scroll.pack(side='right', fill='y')
+    canvas.pack(side='left', fill='both', expand=True)
+    body = ttk.Frame(canvas, padding=12)
+    window = canvas.create_window(0, 0, window=body, anchor='nw')
+
+    def resize(event):
+        canvas.itemconfigure(window, width=event.width)
+        for group in (body, *body.winfo_children()):
+            for widget in group.winfo_children():
+                if isinstance(widget, ttk.Label) and widget.cget('wraplength'):
+                    widget.configure(wraplength=max(100, event.width - 60))
+
+    def wheel(event):
+        if str(event.widget).startswith(str(page) + '.'):
+            canvas.yview_scroll(-2 if event.delta > 0 else 2, 'units')
+
+    def reveal(event):
+        if not str(event.widget).startswith(str(body) + '.'):
+            return
+        y = event.widget.winfo_rooty() - body.winfo_rooty()
+        bottom = y + event.widget.winfo_height()
+        if y < canvas.canvasy(0) or bottom > canvas.canvasy(canvas.winfo_height()):
+            canvas.yview_moveto(max(0, y - 24) / max(1, body.winfo_height()))
+
+    canvas.bind('<Configure>', resize)
+    body.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+    page.winfo_toplevel().bind('<MouseWheel>', wheel, add='+')
+    page.winfo_toplevel().bind('<FocusIn>', reveal, add='+')
+    return body
+
+
+def text_area(window, text):
+    pane = ttk.Frame(window)
+    pane.pack(fill='both', expand=True)
+    box = tk.Text(pane, wrap='word', height=1, width=1, padx=12, pady=12)
+    scroll = ttk.Scrollbar(pane, orient='vertical', command=box.yview)
+    box.configure(yscrollcommand=scroll.set)
+    scroll.pack(side='right', fill='y')
+    box.pack(fill='both', expand=True)
+    box.insert('1.0', text)
+    box.configure(state='disabled')
+    return box
 
 
 class ChatPicker(tk.Toplevel):
@@ -23,11 +98,13 @@ class ChatPicker(tk.Toplevel):
         super().__init__(parent)
         self.title('Выбор чатов для Context Keeper')
         self.geometry('920x650')
+        self.minsize(580, 360)
         self.transient(parent)
         self.result = None
         self.chosen, self.members, self.labels = set(), {}, {}
-        ttk.Label(self, text='Отметьте проект целиком или отдельные чаты. ОК подключит выбранные; '
-            'Отмена ничего не меняет. Чаты без названия или файла скрыты; защищённые выбрать нельзя.', wraplength=880).pack(padx=12, pady=10, anchor='w')
+        self.connected = {tid for tid, row in catalog['chats'].items() if row.get('connected')}
+        ttk.Label(self, text='Отметьте проект или отдельные чаты. ОК добавит только новые подключения. '
+            'Стрелка раскрывает список чатов.', wraplength=540).pack(padx=12, pady=10, anchor='w')
         pane = ttk.Frame(self)
         pane.pack(fill='both', expand=True, padx=12)
         self.tree = ttk.Treeview(pane, show='tree', selectmode='browse')
@@ -38,28 +115,31 @@ class ChatPicker(tk.Toplevel):
         self.tree.tag_configure('unavailable', foreground='#777777')
         for index, group in enumerate(catalog['groups']):
             gid = f'group:{index}'
-            self.labels[gid] = f"{group['name']} — {len(group['ids'])} чатов"
-            self.members[gid] = {tid for tid in group['ids'] if not catalog['chats'][tid]['reason']}
+            self.members[gid] = {tid for tid in group['ids'] if tid not in self.connected and not catalog['chats'][tid]['reason']}
+            count = len(self.connected.intersection(group['ids']))
+            self.labels[gid] = f"{group['name']} — подключено {count} из {len(group['ids'])}, доступно {len(self.members[gid])}"
             self.tree.insert('', 'end', iid=gid, open=False)
             for tid in sorted(group['ids'], key=lambda tid: (catalog['chats'][tid]['title'].casefold(), tid)):
                 row = catalog['chats'][tid]
-                self.labels[tid] = row['title'][:160] + (f" — {row['reason']}" if row['reason'] else '')
-                self.members[tid] = set() if row['reason'] else {tid}
-                self.tree.insert(gid, 'end', iid=tid, tags=('unavailable',) if row['reason'] else ())
-        self.tree.bind('<ButtonRelease-1>', self.click_row)
+                reason = row['reason'] or ('уже подключён' if tid in self.connected else '')
+                self.labels[tid] = (f'[{reason}] ' if reason else '') + row['title'][:160]
+                self.members[tid] = set() if reason else {tid}
+                self.tree.insert(gid, 'end', iid=tid, tags=('unavailable',) if reason else ())
+        bind_tree_click(self.tree, self.click_row)
         self.tree.bind('<space>', lambda _: self.toggle(self.tree.focus()))
         bottom = ttk.Frame(self)
-        bottom.pack(fill='x', padx=12, pady=12)
+        bottom.pack(side='bottom', before=pane, fill='x', padx=12, pady=12)
         self.counter = tk.StringVar()
         ttk.Label(bottom, textvariable=self.counter).pack(side='left')
         ttk.Button(bottom, text='Отмена', command=self.destroy).pack(side='right')
-        ttk.Button(bottom, text='ОК', command=self.accept).pack(side='right', padx=8)
+        self.accept_button = ttk.Button(bottom, text='ОК', command=self.accept)
+        self.accept_button.pack(side='right', padx=8)
+        self.bind('<Escape>', lambda _: self.destroy())
         self.refresh_marks()
         self.grab_set()
 
     def click_row(self, event):
-        if 'indicator' not in self.tree.identify('element', event.x, event.y):
-            self.toggle(self.tree.identify_row(event.y))
+        self.toggle(self.tree.identify_row(event.y))
 
     def toggle(self, iid):
         members = self.members.get(iid, set())
@@ -74,7 +154,8 @@ class ChatPicker(tk.Toplevel):
         for iid, members in self.members.items():
             mark = '—' if not members else '☑' if members <= self.chosen else '◩' if members & self.chosen else '☐'
             self.tree.item(iid, text=mark + ' ' + self.labels[iid])
-        self.counter.set(f'Выбрано чатов: {len(self.chosen)}')
+        self.counter.set(f'Новых подключений: {len(self.chosen)}')
+        self.accept_button.configure(state='normal' if self.chosen else 'disabled')
 
     def accept(self):
         self.result = sorted(self.chosen)
@@ -82,7 +163,7 @@ class ChatPicker(tk.Toplevel):
 
 
 class Application(tk.Tk):
-    def __init__(self, store, smoke=False, source_config_error=''):
+    def __init__(self, store, smoke=False, source_config_error='', start_in_tray=False):
         super().__init__()
         self.store, self.smoke = store, smoke
         self.settings = None
@@ -99,12 +180,18 @@ class Application(tk.Tk):
         self.restart_home = None
         self.monitor_thread = None
         self.last_counter_update = 0
-        self.protocol('WM_DELETE_WINDOW', self.request_close)
+        self._selection_snapshot = None
+        self.tray = None
+        self.was_zoomed = False
+        self.protocol('WM_DELETE_WINDOW', self.hide_or_close)
         self.title('Хранитель контекста Codex — ' + VERSION)
         self.minsize(960, 680)
         self.resizable(True, True)
         self.normal_size = (1120, 790)
         self.restore_window_size()
+        self.was_zoomed = self.state() == 'zoomed'
+        if start_in_tray and not smoke and os.name == 'nt':
+            self.withdraw()
         self.bind('<Configure>', self.remember_window_size)
         self.option_add('*Font', ('Segoe UI', 10))
         style = ttk.Style(self)
@@ -113,6 +200,8 @@ class Application(tk.Tk):
         self.status = tk.StringVar(value='Готово. Зарегистрированные чаты обновляются каждые 30 секунд, пока открыто приложение.')
         self.source_info = tk.StringVar()
         self.build()
+        # Finish ttk's pending theme notification while this interpreter is alive.
+        self.update_idletasks()
         self.refresh()
         if self.source_config_error:
             def disable_unknown_source(widget):
@@ -125,6 +214,14 @@ class Application(tk.Tk):
         if smoke:
             self.after(700, self.destroy)
         else:
+            if os.name == 'nt':
+                try:
+                    from windows_tray import TrayIcon
+                    self.tray = TrayIcon(self.store.root)
+                    self.bind('<Unmap>', self.on_minimize, add='+')
+                except (ImportError, OSError, AttributeError) as exc:
+                    self.show_window()
+                    self.status.set('Значок в трее недоступен. Крестик закроет программу. ' + str(exc))
             self.after(30000, self.periodic)
             def monitor():
                 warnings = ContextWarnings(self.store, stop=self.stop_dispatch)
@@ -145,11 +242,13 @@ class Application(tk.Tk):
         footer.pack(side='bottom', fill='x')
         notebook = ttk.Notebook(self)
         notebook.pack(fill='both', expand=True, padx=12, pady=10)
-        chats, context, integrations, live = (ttk.Frame(notebook, padding=12) for _ in range(4))
+        chats, context = (ttk.Frame(notebook, padding=12) for _ in range(2))
         notebook.add(chats, text='Чаты и документы')
-        notebook.add(context, text='Контекст Codex — общие настройки')
-        notebook.add(live, text='Живой контекст и предупреждения')
-        notebook.add(integrations, text='Восстановление после сжатия')
+        search_tab = ttk.Frame(notebook, padding=12)
+        notebook.add(search_tab, text='Поиск в истории')
+        notebook.add(context, text='Контекст Codex')
+        live = settings_page(notebook, 'Счётчик и предупреждения')
+        integrations = settings_page(notebook, 'Хуки и памятка')
         source = ttk.Frame(chats)
         source.pack(fill='x', pady=(0, 8))
         source_actions = ttk.Frame(source)
@@ -158,47 +257,56 @@ class Application(tk.Tk):
             command=lambda: self.guard(self.choose_source, source_repair=True))
         self.source_picker.pack(side='left')
         ttk.Button(source_actions, text='Проверить базу', command=lambda: self.guard(self.refresh)).pack(side='left', padx=8)
+        ttk.Button(source_actions, text='Архиватор…', command=lambda: self.guard(self.archive_dialog)).pack(side='right')
         self.source_label = ttk.Label(source, textvariable=self.source_info, anchor='w')
         self.source_label.pack(fill='x')
         self.source_label.bind('<Configure>', lambda event: self.source_label.configure(wraplength=max(1, event.width)))
         top = ttk.Frame(chats)
         top.pack(fill='x')
         ttk.Label(top, text='ID чата / codex://threads/…').pack(side='left')
-        self.add_id = ttk.Entry(top, width=43)
-        self.add_id.pack(side='left', padx=8)
+        self.add_id = ttk.Entry(top, width=18)
+        self.add_id.pack(side='left', fill='x', expand=True, padx=8)
+        self.add_id.bind('<Return>', lambda _: self.add_chat())
         self.source_buttons = []
         for label, fn in [('Добавить чат', self.add_chat), ('Выбрать чаты…', lambda: self.guard(self.pick_chats)),
                           ('Обновить архивы', self.sync_all)]:
             button = ttk.Button(top, text=label, command=fn)
             button.pack(side='left', padx=4)
             self.source_buttons.append(button)
-        self.tree = ttk.Treeview(chats, columns=('history', 'memo', 'notes', 'auto', 'status'), show='tree headings', height=7, selectmode='extended')
+        chat_list = ttk.Frame(chats)
+        chat_list.pack(fill='both', expand=True, pady=6)
+        self.tree = ttk.Treeview(chat_list, columns=('history', 'memo', 'notes', 'auto', 'status'), show='tree headings', height=3, selectmode='extended')
         self.tree.heading('#0', text='Проект / чат')
         self.tree.column('#0', width=255, minwidth=180)
         for key, label, width in [('history', 'История', 75), ('memo', 'Мемо', 65),
                 ('notes', 'Заметки', 75), ('auto', 'Автовозврат', 105), ('status', 'Состояние архива', 290)]:
             self.tree.heading(key, text=label)
             self.tree.column(key, width=width, minwidth=60)
-        self.tree.pack(fill='x', pady=10)
+        chat_scroll = ttk.Scrollbar(chat_list, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=chat_scroll.set)
+        chat_scroll.pack(side='right', fill='y')
+        self.tree.pack(side='left', fill='both', expand=True)
         self.tree.bind('<<TreeviewSelect>>', lambda _: self.show_selected())
-        self.tree.bind('<ButtonRelease-1>', self.toggle_cell)
+        bind_tree_click(self.tree, self.toggle_cell)
         ttk.Button(chats, text='Отключить всех, кроме выделенных…',
             command=lambda: self.guard(self.disconnect_others)).pack(anchor='w', pady=(0, 6))
-        ttk.Label(chats, text='Флажки: История — целые закладки и выбранные результаты поиска; Мемо/Заметки — целый документ.\n'
-            'Полный архив всегда сохраняется на диск. Флажки не отправляют весь архив модели.', wraplength=1030).pack(anchor='w')
-        self.details = tk.StringVar(value='Выберите чат. Папка закреплена за ID и не переименовывается автоматически.')
+        ttk.Label(chats, text='Для возврата выберите закладки из истории, мемо или заметки.', wraplength=810).pack(anchor='w')
+        self.details = tk.StringVar(value='Выберите чат.')
         ttk.Label(chats, textvariable=self.details, wraplength=1030).pack(anchor='w', pady=7)
         actions = ttk.Frame(chats)
         actions.pack(fill='x')
         for label, fn in [('Папка', lambda: self.open_file(None)), ('История', lambda: self.open_file('history.md')),
             ('Мемо', lambda: self.open_file('memo.md')), ('Заметки', lambda: self.open_file('notes.md')),
             ('Импорт документа', self.import_doc), ('Закладки', self.bookmarks), ('Предпросмотр возврата', self.preview)]:
-            ttk.Button(actions, text=label, command=lambda f=fn: self.guard(f)).pack(side='left', padx=(0, 5))
-        search = ttk.LabelFrame(chats, text='Поиск по исходной переписке выбранного чата', padding=8)
+            ttk.Button(actions, text=label, width=-1, command=lambda f=fn: self.guard(f)).pack(side='left', padx=(0, 5))
+        self.search_title = tk.StringVar(value='Выберите чат на вкладке «Чаты и документы».')
+        ttk.Label(search_tab, textvariable=self.search_title, wraplength=820).pack(anchor='w')
+        search = ttk.LabelFrame(search_tab, text='Поиск по исходной переписке', padding=8)
         search.pack(fill='both', expand=True, pady=10)
         bar = ttk.Frame(search)
         bar.pack(fill='x')
-        self.query = ttk.Entry(bar)
+        self.query = ttk.Entry(bar, width=15)
+        self.query.bind('<Return>', lambda _: self.search())
         self.query.pack(side='left', fill='x', expand=True)
         ttk.Button(bar, text='Найти', command=self.search).pack(side='left', padx=5)
         ttk.Button(bar, text='Показать выбранное', command=lambda: self.guard(self.view_result)).pack(side='left')
@@ -208,31 +316,32 @@ class Application(tk.Tk):
         for key, label, width in [('role', 'Автор', 100), ('time', 'Время', 170), ('text', 'Фрагмент (полный текст по кнопке)', 640)]:
             self.results.heading(key, text=label)
             self.results.column(key, width=width)
-        self.results.pack(fill='both', expand=True, pady=5)
+        result_scroll = ttk.Scrollbar(search, orient='vertical', command=self.results.yview)
+        self.results.configure(yscrollcommand=result_scroll.set)
+        result_scroll.pack(side='right', fill='y', pady=5)
+        self.results.pack(side='left', fill='both', expand=True, pady=5)
         self.results.bind('<Double-1>', lambda _: self.guard(self.view_result))
         self.search_hits, self.search_thread = [], None
 
-        ttk.Label(context, text='Эти два переопределения общие для Codex, включая непривязанные чаты.\n'
-            'Сохранение не перезапускает и не сжимает чаты. Применение к существующей сессии не гарантируется.',
-            wraplength=1020).pack(anchor='w', pady=(0, 18))
+        ttk.Label(context, text='Размер окна задаётся для всего Codex. Уже открытые чаты могут сохранить прежний размер.',
+            wraplength=800).pack(anchor='w', pady=(0, 18))
         fields = ttk.Frame(context)
         fields.pack(fill='x')
-        self.window, self.compact = ttk.Entry(fields, width=25), ttk.Entry(fields, width=25)
-        for i, (label, field) in enumerate([('Максимум контекста Codex (токены)', self.window), ('Автопорог Codex (токены)', self.compact)]):
-            ttk.Label(fields, text=label).grid(row=i, column=0, sticky='w', pady=6)
-            field.grid(row=i, column=1, padx=14, sticky='w')
-        self.native_info = tk.StringVar(value='Настройки не прочитаны. Пустое поле = удалить переопределение, не нулевой лимит.')
+        ttk.Label(fields, text='Максимум контекста Codex (токены)').pack(side='left')
+        self.window = ttk.Entry(fields, width=25)
+        self.window.pack(side='left', padx=14)
+        self.native_info = tk.StringVar(value='Настройки не прочитаны. Пустое поле возвращает стандартный размер окна.')
         ttk.Label(context, textvariable=self.native_info, wraplength=1020).pack(anchor='w', pady=15)
         buttons = ttk.Frame(context)
         buttons.pack(fill='x')
         ttk.Button(buttons, text='Прочитать из Codex', command=self.read_native).pack(side='left')
         ttk.Button(buttons, text='Сохранить', command=lambda: self.guard(self.save_native)).pack(side='left', padx=8)
-        ttk.Button(buttons, text='Вернуть стандартные', command=lambda: self.guard(self.reset_native)).pack(side='left')
-        ttk.Label(live, text='Выбранный чат: живая метрика Codex', font=('Segoe UI', 12, 'bold')).pack(anchor='w')
+        ttk.Button(buttons, text='Вернуть стандартный размер', command=lambda: self.guard(self.reset_native)).pack(side='left')
+        ttk.Label(live, text='Заполнение контекста выбранного чата', font=('Segoe UI', 12, 'bold')).pack(anchor='w')
         self.live_counter = tk.StringVar(value='Выберите подключённый чат на вкладке «Чаты и документы».')
         ttk.Label(live, textvariable=self.live_counter, wraplength=1000).pack(anchor='w', pady=12)
-        ttk.Button(live, text='Обновить живые счётчики', command=self.warning_refresh.set).pack(anchor='w')
-        warning = ttk.LabelFrame(live, text='Сообщение-напоминание в чат', padding=10)
+        ttk.Button(live, text='Обновить счётчики', command=self.warning_refresh.set).pack(anchor='w')
+        warning = ttk.LabelFrame(live, text='Напоминание агенту о памятке', padding=10)
         warning.pack(fill='x', pady=18)
         self.warning_enabled = tk.BooleanVar(value=False)
         ttk.Checkbutton(warning, text='Напоминать перед заполнением контекста', variable=self.warning_enabled).pack(anchor='w')
@@ -244,9 +353,8 @@ class Application(tk.Tk):
         self.warning_percent.pack(side='left', padx=8)
         ttk.Button(controls, text='Сохранить для чата', command=lambda: self.guard(self.save_context_warning)).pack(side='left')
         ttk.Button(controls, text='Применить ко всем подключённым…', command=lambda: self.guard(lambda: self.save_context_warning(all_chats=True))).pack(side='left', padx=8)
-        ttk.Label(warning, text='Наблюдение работает, пока Keeper открыт, отдельно от обновления архивов.\n'
-            'Напоминание отправляется, когда Codex сообщает, что чат свободен. Сжатие не запускается.\n'
-            'Незагруженные чаты не открываются; при неизвестной метрике сообщение не отправляется.', wraplength=970).pack(anchor='w')
+        ttk.Label(warning, text='Доверенные хуки передают напоминание при следующем сообщении или после инструмента. '
+            'Окно Keeper можно закрыть. Проверка доступна на вкладке «Хуки и памятка».', wraplength=850).pack(anchor='w')
         ttk.Separator(live).pack(fill='x', pady=15)
         ttk.Label(live, text='Последняя запись в архиве (может устареть)').pack(anchor='w')
         self.observation = tk.StringVar(value='Нет выбранного чата / нет доступной метрики.')
@@ -254,24 +362,19 @@ class Application(tk.Tk):
         prep = ttk.Frame(live)
         prep.pack(fill='x')
         ttk.Label(prep, text='Личный предупредительный порог (токены)').pack(side='left')
-        self.threshold = ttk.Entry(prep, width=20)
+        self.threshold = ttk.Entry(prep, width=14)
         self.threshold.pack(side='left', padx=10)
-        ttk.Button(prep, text='Сохранить для выбранного чата', command=lambda: self.guard(self.save_threshold)).pack(side='left')
-        ttk.Label(live, text='Это только предупреждение по последней доступной метрике. Оно не изменяет окно модели и не запускает сжатие.\n'
-            'Протокол допускает config у thread/start и thread/resume; изменение лимитов живого Desktop-чата не проверено.\n'
-            'Большой максимум — вместимость. Расход зависит от реально передаваемого контекста.', wraplength=1020).pack(anchor='w', pady=15)
-
-        ttk.Label(integrations, text='По умолчанию восстановление отключено. Для автоматического возврата нужны:\n'
-            '1. Выбранные документы и «Автовозврат» у нужного чата.\n'
-            '2. Явная установка хука и доверие к нему в Codex.\n'
-            '3. Проверка фактического выполнения после естественного сжатия. Живая доставка пока не подтверждена.', wraplength=1010).pack(anchor='w')
+        ttk.Button(prep, text='Сохранить порог', command=lambda: self.guard(self.save_threshold)).pack(side='left')
+        ttk.Label(live, text='Личный порог показывается только в окне Keeper.', wraplength=810).pack(anchor='w', pady=12)
+        ttk.Label(integrations, text='Для напоминаний включите их на вкладке «Счётчик и предупреждения». '
+            'Для восстановления отметьте документы и «Автовозврат» у нужного чата. '
+            'Подтвердите доверие к обработчикам в Codex через /hooks.', wraplength=800).pack(anchor='w')
         ttk.Label(integrations, text='Лимит возврата для выбранного чата (символы, 1000–32000)').pack(anchor='w', pady=(18, 4))
         self.restore_limit = ttk.Entry(integrations, width=20)
         self.restore_limit.pack(anchor='w')
         ttk.Button(integrations, text='Сохранить лимит', command=lambda: self.guard(self.save_restore_limit)).pack(anchor='w', pady=8)
         ttk.Label(integrations, text='Целые записи, без обрезания. Не вошедшие материалы перечисляются в предпросмотре.\n'
-            'Хук получает developer-контекст; документы внутри явно обозначаются цитируемыми данными, а не инструкциями.\n'
-            'Напоминания во включённых чатах — отдельная функция; сами они не запускают сжатие.', wraplength=1010).pack(anchor='w', pady=10)
+            'Хук получает developer-контекст; документы внутри явно обозначаются цитируемыми данными, а не инструкциями.', wraplength=810).pack(anchor='w', pady=10)
         ttk.Label(integrations, text='Файл hooks.json (существующие обработчики сохраняются)').pack(anchor='w', pady=(14, 4))
         self.hook_path = ttk.Entry(integrations, width=105)
         self.hook_path.insert(0, str(self.store.home / 'hooks.json'))
@@ -280,21 +383,11 @@ class Application(tk.Tk):
         ttk.Label(integrations, textvariable=self.hook_state, wraplength=1010).pack(anchor='w', pady=4)
         hb = ttk.Frame(integrations)
         hb.pack(fill='x', pady=12)
-        ttk.Button(hb, text='Установить хук…', command=lambda: self.guard(self.install)).pack(side='left')
-        ttk.Button(hb, text='Проверить подключение (без сжатия)', command=lambda: self.guard(self.check_hook)).pack(side='left', padx=8)
-        ttk.Button(hb, text='Удалить только наш хук…', command=lambda: self.guard(self.uninstall)).pack(side='left', padx=8)
+        ttk.Button(hb, text='Установить хуки…', command=lambda: self.guard(self.install)).pack(side='left')
+        ttk.Button(hb, text='Проверить подключение', command=lambda: self.guard(self.check_hook)).pack(side='left', padx=8)
+        ttk.Button(hb, text='Удалить хуки Keeper…', command=lambda: self.guard(self.uninstall)).pack(side='left', padx=8)
         ttk.Label(integrations, text='Чаты можно исключить локальным списком защиты.\n'
             'Папки чатов изолированы по полному ID. Источники Codex открываются только для чтения.', wraplength=1010).pack(anchor='w', pady=10)
-        cb = ttk.Frame(integrations)
-        cb.pack(fill='x', pady=8)
-        ttk.Button(cb, text='Самосжатие: разрешить / запретить запросы чату…', command=lambda: self.guard(self.toggle_compaction)).pack(side='left')
-        ttk.Button(cb, text='Очередь сжатия', command=lambda: self.guard(self.show_queue)).pack(side='left', padx=8)
-        ttk.Button(cb, text='MCP-конфигурация', command=lambda: self.guard(self.mcp_config)).pack(side='left')
-        ttk.Button(integrations, text='Удалённое сжатие: разрешить / запретить запуск…',
-            command=lambda: self.guard(self.toggle_unsafe)).pack(anchor='w', pady=6)
-        ttk.Label(integrations, text='Самосжатие и удалённый запуск по умолчанию выключены.\n'
-            'Для выполнения нужны оба разрешения; включаются отдельно для выбранного чата.',
-            wraplength=1010).pack(anchor='w')
         activity = ttk.Frame(footer)
         activity.pack(fill='x', padx=12)
         self.progress = ttk.Progressbar(activity, mode='indeterminate', length=150)
@@ -336,6 +429,39 @@ class Application(tk.Tk):
             self.status.set(str(exc))
             messagebox.showerror('Хранитель контекста', str(exc), parent=self)
 
+    def on_minimize(self, event):
+        if event.widget is self and self.state() == 'iconic':
+            self.after_idle(self.hide_minimized)
+
+    def hide_minimized(self):
+        if self.state() == 'iconic' and self.tray and self.tray.ready:
+            self.withdraw()
+
+    def hide_or_close(self):
+        if self.tray and self.tray.ready:
+            self.withdraw()
+        else:
+            self.request_close()
+
+    def show_window(self):
+        self.deiconify()
+        if self.was_zoomed and os.name == 'nt':
+            self.state('zoomed')
+        self.lift()
+        (self.grab_current() or self).focus_force()
+
+    def process_tray(self):
+        from windows_tray import EXIT
+        while self.tray.events:
+            command = self.tray.events.popleft()
+            if command == EXIT and not self.grab_current() and not self.selecting_source:
+                self.request_close()
+                return not self.pending_close
+            self.show_window()
+            if not self.tray.ready:
+                self.status.set('Значок в трее недоступен. Крестик закроет программу.')
+        return False
+
     def request_close(self):
         self.stop_dispatch.set()
         self.warning_refresh.set()
@@ -344,11 +470,14 @@ class Application(tk.Tk):
         if self.busy:
             self.pending_close = True
             self.stop_dispatch.set()
-            self.status.set('Закрытие после завершения текущей операции; уже отправленное сжатие не отменяется.')
+            self.status.set('Закрытие после завершения текущей операции.')
         else:
             self.destroy()
 
     def destroy(self):
+        if self.tray:
+            self.tray.close()
+            self.tray = None
         self.stop_dispatch.set()
         self.warning_refresh.set()
         for pending in self.tk.call('after', 'info'):
@@ -373,7 +502,11 @@ class Application(tk.Tk):
             self.state('zoomed')
 
     def remember_window_size(self, event):
-        if event.widget is self and self.state() == 'normal':
+        if event.widget is not self:
+            return
+        if self.state() in ('normal', 'zoomed'):
+            self.was_zoomed = self.state() == 'zoomed'
+        if self.state() == 'normal':
             size = (self.winfo_width(), self.winfo_height())
             if size[0] >= 960 and size[1] >= 680:
                 self.normal_size = size
@@ -381,7 +514,7 @@ class Application(tk.Tk):
     def save_window_size(self):
         try:
             write_json(self.store.root / 'window.json', {'width': self.normal_size[0],
-                'height': self.normal_size[1], 'maximized': self.state() == 'zoomed'})
+                'height': self.normal_size[1], 'maximized': self.was_zoomed})
         except OSError as exc:
             self.status.set('Не удалось сохранить размер окна: ' + str(exc))
 
@@ -401,6 +534,8 @@ class Application(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def check_work(self):
+        if self.tray and not self.pending_close and self.process_tray():
+            return
         try:
             for _ in range(100):
                 ok, value, done = self.work.get_nowait()
@@ -448,20 +583,28 @@ class Application(tk.Tk):
     def reveal_chats(self, ids):
         visible = [tid for tid in ids if self.tree.exists(tid)]
         for tid in visible:
-            self.tree.item(self.tree.parent(tid), open=True)
+            parent = self.tree.parent(tid)
+            if parent:
+                self.tree.item(parent, open=True)
         if visible:
             self.tree.selection_set(visible)
             self.tree.see(visible[0])
 
     def selected(self):
         ids = self.tree.selection()
-        if not ids or ids[0] not in self.store.registry()['chats']:
+        if len(ids) != 1:
+            raise ValueError('Выберите один чат для этой операции.')
+        row = self.store.registry()['chats'].get(ids[0])
+        if not row:
             raise ValueError('Сначала выберите чат.')
+        if row.get('connection_pending'):
+            raise ValueError('Подключение не завершено. Повторите добавление чата.')
         return ids[0]
 
     def refresh(self):
         stamp = (self.store.root / 'registry.json').stat().st_mtime_ns
         selected = self.tree.selection()
+        scroll = self.tree.yview()
         rows = self.store.registry()['chats']
         opened = {iid: bool(self.tree.item(iid, 'open')) for iid in self.tree.get_children()}
         try:
@@ -492,36 +635,63 @@ class Application(tk.Tk):
             for tid in sorted(members, key=lambda tid: (rows[tid]['title'].casefold(), tid)):
                 row = rows[tid]
                 vals = ['☑' if row['selected'][key] else '☐' for key in KEYS]
-                vals += ['☑' if row['auto_restore'] else '☐', row['status']]
+                status = 'Повторите подключение' if row.get('connection_pending') else row['status']
+                vals += ['☑' if row['auto_restore'] else '☐', status]
                 self.tree.insert(gid, 'end', iid=tid, text=row['title'], values=vals)
-        if selected and selected[0] in rows:
-            self.tree.selection_set(selected[0])
+        retained = [item for item in selected if self.tree.exists(item)]
+        if retained:
+            self.tree.selection_set(retained)
+        if scroll:
+            self.tree.yview_moveto(scroll[0])
         self.registry_stamp = stamp
 
     def show_selected(self):
-        if not self.tree.selection() or self.tree.selection()[0] not in self.store.registry()['chats']:
+        selection = self.tree.selection()
+        tid = selection[0] if len(selection) == 1 else None
+        row = self.store.registry()['chats'].get(tid)
+        if row is None or row.get('connection_pending'):
+            if self._selection_snapshot is not None:
+                self._selection_snapshot = None
+                self.warning_enabled.set(False)
+                self.warning_percent.delete(0, 'end')
+                self.warning_percent.insert(0, '90')
+                self.threshold.delete(0, 'end')
+                self.restore_limit.delete(0, 'end')
+            if row is not None:
+                self.details.set('Подключение не завершено. Повторите добавление чата.')
+            elif len(selection) > 1:
+                self.details.set(f'Выбрано строк: {len(selection)}. Для работы с документами выберите один чат.')
+            else:
+                self.details.set('Выберите чат.')
+            self.search_title.set('Выберите чат на вкладке «Чаты и документы».')
+            self.observation.set('')
+            self.refresh_live_counter()
+            self.results.delete(*self.results.get_children())
+            self.search_hits, self.search_thread = [], None
             return
-        tid = self.selected()
-        row = self.store.registry()['chats'][tid]
-        self.warning_enabled.set(row.get('context_warning_enabled', False))
-        self.warning_percent.delete(0, 'end')
-        self.warning_percent.insert(0, str(row.get('context_warning_percent', 90)))
+        # A background redraw must preserve drafts for the same chat.
+        snapshot = (tid, row.get('context_warning_enabled', False), row.get('context_warning_percent', 90),
+                    row.get('preparation_threshold'), row['limit'])
+        previous = self._selection_snapshot
+        changed_chat = previous is None or tid != previous[0]
+        if changed_chat or snapshot[1] != previous[1]:
+            self.warning_enabled.set(snapshot[1])
+        for index, field in enumerate((self.warning_percent, self.threshold, self.restore_limit), 2):
+            if changed_chat or snapshot[index] != previous[index]:
+                field.delete(0, 'end')
+                if snapshot[index] is not None:
+                    field.insert(0, str(snapshot[index]))
+        self._selection_snapshot = snapshot
         self.refresh_live_counter()
-        self.details.set(f"ID: {tid}\nПапка: {self.store.folder(tid)}\n"
-            f"Самосжатие (запросы): {'включено' if row.get('allow_compaction') else 'выключено'}; "
-            f"удалённый запуск: {'включён' if row.get('unsafe_native_compaction') else 'выключен'}.")
-        self.threshold.delete(0, 'end')
-        if row.get('preparation_threshold'):
-            self.threshold.insert(0, str(row['preparation_threshold']))
-        self.restore_limit.delete(0, 'end')
-        self.restore_limit.insert(0, str(row['limit']))
+        self.search_title.set(f"Поиск в чате «{row['title']}»")
+        self.details.set(f"ID: {tid}")
         obs = self.store.observed(tid)
         info = obs.get('info', {})
         window = info.get('model_context_window', 'нет точных данных')
         last = info.get('last_token_usage') or {}
         used = last.get('total_tokens', 'нет точных данных')
         self.observation.set(f"{row['title']}: окно {window}; использовано {used}; время измерения {obs.get('timestamp', 'неизвестно')}.\n"
-            'Это последняя локальная запись, не гарантированно живое значение. Порог автосжатия сессии: нет подтверждённых данных.' +
+            'Это последняя локальная запись, не гарантированно живое значение.' +
             ('\nПредупредительный порог достигнут.' if type(used) is int and row.get('preparation_threshold') and used >= row['preparation_threshold'] else ''))
         if self.search_thread != tid:
             self.results.delete(*self.results.get_children())
@@ -555,6 +725,66 @@ class Application(tk.Tk):
             self.refresh()
         self.guard(change)
 
+    def archive_dialog(self):
+        if self.busy:
+            self.status.set('Дождитесь завершения текущей операции.')
+            return
+        rows = self.store.connected_chats()
+        selected = set()
+        for item in self.tree.selection():
+            if item in rows:
+                selected.add(item)
+            else:
+                selected.update(tid for tid in self.tree.get_children(item) if tid in rows)
+        window = tk.Toplevel(self)
+        window.title('Архиватор Keeper')
+        window.transient(self)
+        window.resizable(False, False)
+        panel = ttk.Frame(window, padding=16)
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='Упаковка файлов на диске', font=('Segoe UI', 12, 'bold')).pack(anchor='w')
+        ttk.Label(panel, text='Keeper упакует выбранные файлы от 1 МиБ. '
+            'История, поиск, заметки и памятки останутся доступны. '
+            'Каждый файл проверяется перед заменой. Распаковка потребует свободного места.',
+            wraplength=480).pack(anchor='w', pady=10)
+        scope = tk.StringVar(value='selected' if selected else 'all')
+        ttk.Radiobutton(panel, text=f'Выбранные чаты и проекты ({len(selected)})',
+            variable=scope, value='selected', state='normal' if selected else 'disabled').pack(anchor='w')
+        ttk.Radiobutton(panel, text=f'Все подключённые чаты ({len(rows)})',
+            variable=scope, value='all').pack(anchor='w')
+        ttk.Label(panel, text='Какие файлы обработать').pack(anchor='w', pady=(12, 4))
+        choice = tk.StringVar(window, value='source.jsonl')
+        for value, label in (('source.jsonl', 'Только source.jsonl — полная копия переписки'),
+                             ('compacted-view.json', 'Только compacted-view.json — записи сжатий'),
+                             ('both', 'Оба файла')):
+            ttk.Radiobutton(panel, text=label, variable=choice, value=value).pack(anchor='w')
+        actions = ttk.Frame(panel)
+        actions.pack(fill='x', pady=(14, 0))
+
+        def done(result):
+            difference = result['bytes_before'] - result['bytes_after']
+            amount = f'{abs(difference) / 1048576:.1f} МиБ'
+            change = 'освобождено' if difference >= 0 else 'занято дополнительно'
+            self.status.set(f"Обработано файлов: {result['files']}, {change} {amount}. Ошибок: {len(result['errors'])}.")
+            if result['errors']:
+                self.text_window('Не удалось обработать', '\n'.join(result['errors']), False)
+
+        def start(action):
+            ids = sorted(selected if scope.get() == 'selected' else rows)
+            if not ids or self.busy:
+                self.status.set('Нет подключённых чатов.' if not ids else 'Дождитесь окончания операции.')
+                return
+            file = choice.get()
+            window.destroy()
+            self.run(lambda: self.store.archive_storage(ids, action, self.report_progress, file=file), done)
+
+        ttk.Button(actions, text='Упаковать', command=lambda: start('pack')).pack(side='left')
+        ttk.Button(actions, text='Распаковать', command=lambda: start('unpack')).pack(side='left', padx=8)
+        ttk.Button(actions, text='Отмена', command=window.destroy).pack(side='right')
+        window.bind('<Escape>', lambda _: window.destroy())
+        window.grab_set()
+        self.wait_window(window)
+
     def disconnect_others(self):
         if self.busy:
             self.status.set('Дождитесь завершения текущей операции.')
@@ -579,7 +809,16 @@ class Application(tk.Tk):
     def add_chat(self):
         value = self.add_id.get()
         from core import thread_id
-        self.guard(lambda: self.connect_selected([thread_id(value)]))
+        def add():
+            tid = thread_id(value)
+            existing = self.store.registry()['chats'].get(tid)
+            if existing and not existing.get('connection_pending'):
+                self.refresh()
+                self.reveal_chats([tid])
+                self.status.set('Чат уже подключён. Его настройки сохранены.')
+                return
+            self.connect_selected([tid])
+        self.guard(add)
 
     def sync_all(self):
         if self.source_error:
@@ -589,7 +828,11 @@ class Application(tk.Tk):
             errors = []
             unavailable = 0
             processed = 0
-            for tid, row in self.store.registry()['chats'].items():
+            rows = self.store.connected_chats()
+            for index, (tid, row) in enumerate(rows.items(), 1):
+                if self.stop_dispatch.is_set():
+                    return processed, unavailable, errors
+                self.report_progress(index, len(rows), row.get('title', tid), 'Проверка архива')
                 try:
                     self.store.sync(tid)
                     processed += 1
@@ -597,10 +840,6 @@ class Application(tk.Tk):
                     unavailable += 1
                 except Exception as exc:
                     errors.append(tid + ': ' + str(exc))
-            from compaction import CompactionQueue
-            queue = CompactionQueue(self.store)
-            queue.shutdown_event = self.stop_dispatch
-            queue.tick()
             return processed, unavailable, errors
         def done(result):
             processed, unavailable, errors = result
@@ -634,39 +873,52 @@ class Application(tk.Tk):
         if not messagebox.askyesno('Подключить выбранные чаты',
             f'Подключить выбранные чаты: {len(ids)}?\n'
             'Чаты из списка защиты будут пропущены. Включатся История, Мемо, Заметки, '
-            'Автовозврат. Самосжатие и удалённое сжатие будут выключены.\n'
+            'Автовозврат.\n'
             'Также включатся живой счётчик и сообщения-напоминания при 90% (порог можно изменить).\n'
-            'Сама кнопка не запускает сжатие и не меняет глобальные лимиты. '
+            'Глобальный размер окна сохраняется. '
             'Недоступные архивы будут пропущены. Новые чаты потребуют повторного нажатия; '
-            'отдельные MCP-привязки не создаются. Не выбранные чаты не меняются.\n\n'
+            'настройки уже подключённых чатов сохранятся.\n\n'
             'Продолжить?', parent=self):
             return
-        if not configured_hook(self.hook_path.get(), self.hook_command()) and not self.install():
+        if not configured_hook(self.hook_path.get(), self.hook_command(), include_warnings=True) and not self.install():
             return
+        previous = self.tree.selection()
+        original_input = self.add_id.get()
         def done(result):
-            self.reveal_chats(result['connected'])
+            reveal = result['connected'] or result.get('existing') or previous
+            if reveal:
+                self.reveal_chats(reveal)
+            else:
+                self.tree.selection_remove(*self.tree.selection())
+            if result['connected'] and len(ids) == 1 and self.add_id.get() == original_input and original_input.strip().endswith(ids[0]):
+                self.add_id.delete(0, 'end')
             self.status.set(f"Подключено: {len(result['connected'])}; защищённых пропущено: "
                 f"{len(result['protected'])}; ошибок: {len(result['errors'])}. Доверие к хуку проверяется отдельно.")
             self.status.set(self.status.get() + f" Недоступных архивов пропущено: {len(result['unavailable'])}.")
+            if result.get('existing'):
+                self.status.set(self.status.get() + f" Уже подключено: {len(result['existing'])}.")
             if result['errors']:
                 self.text_window('Ошибки подключения — остальные чаты обработаны', '\n'.join(result['errors']))
-        self.run(lambda: self.store.connect_selected(ids, progress=self.report_progress), done)
+        self.run(lambda: self.store.connect_selected(ids, progress=self.report_progress, new_only=True), done)
 
     def periodic(self):
         if not self.busy and not self.selecting_source:
             self.refresh()
-            if not self.source_error and self.store.registry()['chats']:
+            if not self.source_error and self.store.connected_chats():
                 self.sync_all()
         self.after(30000, self.periodic)
 
     def open_file(self, name):
-        path = self.store.folder(self.selected())
+        tid = self.selected()
+        path = self.store.folder(tid)
         if name:
             path /= name
         if not path.exists():
             raise ValueError('Архив ещё не создан; обновите чат.')
         if name == 'history.md':
-            self.text_window('История чата — UTF-8', path.read_text(encoding='utf-8-sig'))
+            with committed_view(self.store, tid, name) as history:
+                text = history.read()
+            self.text_window('История чата — UTF-8', text)
             return
         open_document(path)
 
@@ -679,13 +931,16 @@ class Application(tk.Tk):
         if not path:
             return
         content = Path(path).read_text(encoding='utf-8-sig')
-        target = self.store.folder(tid) / (which + '.md')
-        if target.stat().st_size and not messagebox.askyesno('Замена документа', 'Заменить документ выбранного чата? Сначала будет сохранена резервная копия.', parent=self):
+        target = self.store.document_path(tid, which)
+        before = target.read_bytes()
+        if before and not messagebox.askyesno('Замена документа',
+                'Заменить документ выбранного чата? Сначала будет сохранена резервная копия.', parent=self):
             return
         with lock(self.store.root):
-            if target.stat().st_size:
-                import time
-                atomic(target.with_name(target.name + '.backup-' + str(time.time_ns())), target.read_bytes())
+            if self.store.document_path(tid, which) != target or target.read_bytes() != before:
+                raise ValueError('Документ изменился во время импорта. Проверьте его и повторите импорт.')
+            if before:
+                atomic(target.with_name(target.name + '.backup-' + str(time.time_ns())), before)
             atomic(target, content)
         self.status.set('Документ импортирован только в выбранный чат.')
 
@@ -693,10 +948,7 @@ class Application(tk.Tk):
         window = tk.Toplevel(self)
         window.title(title)
         window.geometry('900x620')
-        box = tk.Text(window, wrap='word', padx=12, pady=12)
-        box.pack(fill='both', expand=True)
-        box.insert('1.0', text)
-        box.configure(state='disabled')
+        text_area(window, text)
         if copy:
             def clipboard():
                 self.clipboard_clear()
@@ -715,6 +967,9 @@ class Application(tk.Tk):
         def start():
             tid, query = self.selected(), self.query.get()
             def done(hits):
+                if self.tree.selection() != (tid,):
+                    self.status.set('Выбран другой чат. Повторите поиск в нём.')
+                    return
                 self.search_hits, self.search_thread = hits, tid
                 self.results.delete(*self.results.get_children())
                 for i, m in enumerate(hits):
@@ -742,13 +997,12 @@ class Application(tk.Tk):
         window = tk.Toplevel(self)
         window.title('Выделите точный фрагмент исходного сообщения')
         window.geometry('850x550')
-        box = tk.Text(window, wrap='word')
-        box.pack(fill='both', expand=True)
-        box.insert('1.0', message['text'])
-        box.configure(state='disabled')
+        box = text_area(window, message['text'])
         tid = self.selected()
         def pin():
             def operation():
+                if not box.tag_ranges('sel'):
+                    raise ValueError('Сначала выделите текст для закладки.')
                 excerpt = box.get('sel.first', 'sel.last')
                 key = simpledialog.askstring('Закладка', 'ID (повтор ID обновит его цитату):', parent=window)
                 if key:
@@ -760,7 +1014,8 @@ class Application(tk.Tk):
 
     def bookmarks(self):
         tid = self.selected()
-        state = read_json(self.store.folder(tid) / 'bookmarks.json')
+        with committed_view(self.store, tid, 'bookmarks.json') as bookmarks:
+            state = json.load(bookmarks)
         text = json.dumps(state['entries'], ensure_ascii=False, indent=2)
         window = self.text_window('Закладки: обновление через [[память:id]], снятие через [[забыть:id]]', text, False)
         def unpin():
@@ -777,7 +1032,7 @@ class Application(tk.Tk):
             return
         inputs = self.pending_native_read
         if inputs is None:
-            inputs = (self.window.get(), self.compact.get())
+            inputs = self.window.get()
         if self.busy:
             self.pending_native_read = inputs
             self.status.set('Чтение настроек Codex ожидает завершения текущей операции.')
@@ -790,32 +1045,37 @@ class Application(tk.Tk):
         self.run(read, lambda value: self.show_native(value, preserve_edits=inputs))
 
     def show_native(self, value, *, preserve_edits=None):
-        for index, (field, key) in enumerate([(self.window, 'model_context_window'), (self.compact, 'model_auto_compact_token_limit')]):
-            if preserve_edits is not None and field.get() != preserve_edits[index]:
-                continue
-            field.delete(0, 'end')
-            if value['configured'][key] is not None:
-                field.insert(0, f"{value['configured'][key]:,}".replace(',', ' '))
-        self.native_info.set(f"Файл: {value['file']}\nПользовательские переопределения: {value['configured']}\n"
-            f"Эффективная конфигурация app-server: {value['effective']}. Это не измерение живого чата.")
+        if preserve_edits is None or self.window.get() == preserve_edits:
+            self.window.delete(0, 'end')
+            configured = value['configured']['model_context_window']
+            if configured is not None:
+                self.window.insert(0, f"{configured:,}".replace(',', ' '))
+        configured = value['configured']['model_context_window']
+        effective = value['effective'].get('model_context_window')
+        self.native_info.set(f"Файл: {value['file']}\nРазмер в настройках: {configured or 'стандартный'}\n"
+            f"Значение app-server: {effective or 'по умолчанию'}.")
 
     def save_native(self):
         if self.busy or self.pending_native_read is not None:
             raise ValueError('Дождитесь завершения операции и чтения настроек Codex перед сохранением.')
         if self.settings is None or self.settings.snapshot is None:
             raise ValueError('Сначала прочитайте настройки Codex.')
-        window, compact = parse_limit(self.window.get()), parse_limit(self.compact.get())
-        if not messagebox.askyesno('Общие настройки Codex', f'Записать общие значения: окно {window}, автопорог {compact}?\nЭто может повлиять на новые сессии всех чатов. Существующие чаты не перезапускаются.', parent=self):
+        window = parse_limit(self.window.get())
+        if not messagebox.askyesno('Общие настройки Codex', f'Изменить размер окна Codex на {window or "стандартный"}?\nЭто может повлиять на новые сессии всех чатов. Существующие чаты не перезапускаются.', parent=self):
             return
-        self.run(lambda: self.settings.save(window, compact), self.show_native)
+        inputs = self.window.get()
+        self.run(lambda: self.settings.save(window),
+                 lambda value: self.show_native(value, preserve_edits=inputs))
 
     def reset_native(self):
         if self.busy or self.pending_native_read is not None:
             raise ValueError('Дождитесь завершения операции и чтения настроек Codex перед сбросом.')
         if self.settings is None or self.settings.snapshot is None:
             raise ValueError('Сначала прочитайте настройки Codex.')
-        if messagebox.askyesno('Стандартные настройки', 'Удалить только два пользовательских переопределения контекста? Другие настройки сохраняются.', parent=self):
-            self.run(lambda: self.settings.save(None, None), self.show_native)
+        if messagebox.askyesno('Стандартные настройки', 'Вернуть стандартный размер окна Codex?', parent=self):
+            inputs = self.window.get()
+            self.run(lambda: self.settings.save(None),
+                     lambda value: self.show_native(value, preserve_edits=inputs))
 
     def save_threshold(self):
         self.store.update(self.selected(), preparation_threshold=parse_limit(self.threshold.get()))
@@ -826,7 +1086,7 @@ class Application(tk.Tk):
             tid = self.selected()
             record = load_warning_state(self.store.root)['chats'].get(tid, {})
             text = counter_text(record.get('observation'))
-            if record.get('status'):
+            if record.get('status') and record.get('observation', {}).get('available'):
                 label = {'sent': 'отправлено', 'not_started': 'отложено', 'ambiguous': 'доставка не подтверждена',
                     'dispatching': 'отправляется'}.get(record['status'], record['status'])
                 text += '\nНапоминание: ' + label + '. ' + record.get('detail', '')
@@ -843,13 +1103,13 @@ class Application(tk.Tk):
             raise ValueError('Дождитесь завершения текущей операции перед изменением предупреждений.')
         percent = parse_limit(self.warning_percent.get())
         enabled = self.warning_enabled.get()
-        ids = list(self.store.registry()['chats']) if all_chats else [self.selected()]
+        ids = list(self.store.connected_chats()) if all_chats else [self.selected()]
         if all_chats and not messagebox.askyesno('Предупреждения во всех чатах',
-                f'Применить: включено={enabled}, порог={percent}% для {len(ids)} чатов?\nЭто разрешает сообщения-напоминания, но не сжатие.', parent=self):
+                f'Применить: включено={enabled}, порог={percent}% для {len(ids)} чатов?\nНапоминания передаются агенту через доверенные хуки Codex.', parent=self):
             return
         self.store.configure_context_warnings(ids, enabled, percent)
         self.warning_refresh.set()
-        self.status.set('Предупреждения настроены; метрика берётся из живого Codex.')
+        self.status.set('Настройки сохранены. Проверьте доверие к хукам на вкладке «Хуки и памятка».')
 
     def save_restore_limit(self):
         value = parse_limit(self.restore_limit.get())
@@ -877,68 +1137,26 @@ class Application(tk.Tk):
     def install(self):
         cmd = self.hook_command()
         path = Path(self.hook_path.get())
-        if messagebox.askyesno('Подключение хука', f'Установить или обновить наш обработчик в {path}?\nСуществующие записи сохраняются; будет резервная копия.\nАвтовозврат действует только на явно включённые чаты.', parent=self):
-            self.status.set(install_hook(path, cmd))
-            self.hook_state.set('Хук записан; проверьте доверие через /hooks. Живая доставка не подтверждена.')
-            return True
-        return False
+        if not messagebox.askyesno('Подключение Keeper',
+                f'Добавить в {path} восстановление и два хука напоминаний?\n'
+                'Предыдущие настройки сохранятся в резервной копии.', parent=self):
+            return False
+        install_hook(path, cmd, include_warnings=True)
+        self.hook_state.set('Проверьте доверие к SessionStart, UserPromptSubmit и PostToolUse в /hooks.')
+        self.status.set('Хуки Keeper настроены.')
+        return True
 
     def check_hook(self):
         cmd = self.hook_command()
-        if not configured_hook(self.hook_path.get(), cmd):
-            self.hook_state.set('Хук отсутствует или требует обновления. Нажмите «Установить хук…»; сжатие не требуется.')
-            return
-        from native import Rpc
-        self.run(lambda: runtime_hook_status(Rpc(home=self.store.home).call('hooks/list', {}), cmd),
-            lambda state: self.hook_state.set('Codex: ' + state))
+        def checked(response):
+            self.hook_state.set('Возврат: ' + runtime_hook_status(response, cmd)
+                                + '\nНапоминания: ' + warning_hook_status(response, cmd))
+        self.run(lambda: Rpc(home=self.store.home).call('hooks/list', {}), checked)
 
     def uninstall(self):
         cmd = self.hook_command()
         path = Path(self.hook_path.get())
-        if messagebox.askyesno('Удаление хука', f'Удалить только обработчик этой установки из {path}?', parent=self):
-            remove_hook(path, cmd)
-            self.status.set('Наш обработчик удалён; другие сохранены.')
-
-    def toggle_compaction(self):
-        tid = self.selected()
-        row = self.store.registry()['chats'][tid]
-        enabled = row.get('allow_compaction', False)
-        if not enabled and not messagebox.askyesno('Самосжатие', f"Разрешить чату «{row['title']}» запрашивать сжатие?\nДля выполнения также нужно разрешение удалённого запуска.", parent=self):
-            return
-        self.store.update(tid, allow_compaction=not enabled)
-        self.status.set('MCP-запросы разрешены.' if not enabled else 'MCP-запросы запрещены.')
-
-    def toggle_unsafe(self):
-        tid = self.selected()
-        row = self.store.registry()['chats'][tid]
-        enabled = row.get('unsafe_native_compaction', False)
-        if not enabled and not messagebox.askyesno('Удалённое сжатие',
-            f"Разрешить внешний запуск сжатия для чата «{row['title']}»?", parent=self):
-            return
-        self.store.update(tid, unsafe_native_compaction=not enabled)
-        self.show_selected()
-        self.status.set('Удалённый запуск разрешён выбранному чату.' if not enabled else 'Удалённый запуск выключен.')
-
-    def show_queue(self):
-        from compaction import CompactionQueue
-        queue = CompactionQueue(self.store)
-        tid = self.selected()
-        rows = {k: v for k, v in queue.load()['requests'].items() if v['thread_id'] == tid}
-        window = self.text_window('Очередь выбранного чата', json.dumps(rows, ensure_ascii=False, indent=2), False)
-        def cancel():
-            rid = simpledialog.askstring('Отмена', 'ID запроса:', parent=window)
-            if rid:
-                self.guard(lambda: queue.cancel(rid, tid))
-        ttk.Button(window, text='Отменить запрос по ID', command=cancel).pack(pady=5)
-
-    def mcp_config(self):
-        tid = self.selected()
-        exe = hook_executable()
-        args = ['--mcp', '--bound-thread', tid, '--data', str(self.store.root), '--codex-home', str(self.store.home)]
-        name = 'context_keeper_' + tid.replace('-', '_')
-        # JSON displayed as data, never writes native config automatically.
-        text = ('MCP stdio configuration (JSON example; configure your client explicitly).\n'
-            'Compaction requires BOTH per-chat request and external-launch permissions; both default off.\n\n' +
-            json.dumps({'mcpServers': {name: {'command': str(exe), 'args': args}}}, ensure_ascii=False, indent=2) +
-            '\n\nCodex config.toml equivalent:\n' + f'[mcp_servers.{name}]\ncommand = ' + json.dumps(str(exe)) + '\nargs = ' + json.dumps(args) + '\n')
-        self.text_window('Явная MCP-привязка к выбранному чату', text)
+        if messagebox.askyesno('Отключение Keeper', f'Удалить обработчики Keeper из {path}?', parent=self):
+            remove_hook(path, cmd, include_warnings=True)
+            self.hook_state.set('Хуки Keeper удалены из выбранного файла.')
+            self.status.set('Обработчики Keeper удалены.')

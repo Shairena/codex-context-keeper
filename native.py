@@ -11,7 +11,7 @@ import time
 import sys
 from version import VERSION
 
-LIMIT_KEYS = ('model_context_window', 'model_auto_compact_token_limit')
+LIMIT_KEYS = ('model_context_window',)
 
 
 def resolve_cli():
@@ -102,6 +102,7 @@ class ContextSettings:
         self.snapshot = None
 
     def read(self):
+        self.snapshot = None
         response = self.rpc.call('config/read', {'includeLayers': True})
         layers = [layer for layer in response.get('layers', [])
             if isinstance(layer.get('name'), dict) and layer['name'].get('type') == 'user' and not layer['name'].get('profile')]
@@ -117,25 +118,24 @@ class ContextSettings:
         self.snapshot = result
         return result
 
-    def save(self, window, compact):
+    def save(self, window):
         if self.snapshot is None:
             raise ValueError('Сначала прочитайте текущие настройки.')
-        if any(v is not None and (type(v) is not int or v <= 0 or v > 2**63 - 1) for v in (window, compact)):
-            raise ValueError('Нужны положительные целые числа; пусто означает отсутствие переопределения.')
-        if window is not None and compact is not None and compact > window:
-            raise ValueError('Автопорог не может превышать заданное окно.')
-        desired = dict(zip(LIMIT_KEYS, (window, compact)))
+        if window is not None and (type(window) is not int or not 0 < window <= 2**63 - 1):
+            raise ValueError('Нужно положительное целое число. Пустое поле снимает переопределение.')
+        desired = {'model_context_window': window}
         edits = [{'keyPath': k, 'value': v, 'mergeStrategy': 'replace'} for k, v in desired.items()
             if v != self.snapshot['configured'][k]]
         if not edits:
             return self.snapshot
-        result = self.rpc.call('config/batchWrite', {'filePath': self.snapshot['file'],
-            'expectedVersion': self.snapshot['version'], 'reloadUserConfig': False, 'edits': edits})
+        previous, self.snapshot = self.snapshot, None
+        result = self.rpc.call('config/batchWrite', {'filePath': previous['file'],
+            'expectedVersion': previous['version'], 'reloadUserConfig': False, 'edits': edits})
         if result.get('status') != 'ok':
-            self.snapshot = None
             raise ValueError('Запись не подтверждена или перекрыта другим слоем. Перечитайте настройки.')
         result = self.read()
         if result['configured'] != desired:
+            self.snapshot = None
             raise ValueError('Перечитанные значения не совпали с запросом. Проверьте конфигурацию.')
         return result
 

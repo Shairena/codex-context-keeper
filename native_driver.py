@@ -1,20 +1,15 @@
-"""Explicitly risk-accepted native owner driver, NOT an atomic idle guard."""
+"""Read the current Desktop observation when the optional bridge is available."""
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 from platform_support import bridge_executable
 
 
-class UnsafeNativeDriver:
-    unsafe_driver = True
-    verified_atomic_idle_guard = False
-
-    def __init__(self, executable=None, home=None, data=None):
+class DesktopObserver:
+    def __init__(self, executable=None, home=None):
         self.executable = Path(executable or bridge_executable())
         self.home = Path(home or os.environ.get('CODEX_HOME', Path.home() / '.codex')).resolve()
-        self.data = Path(data).resolve() if data is not None else None
 
     def call(self, args, timeout):
         if not self.executable.is_file():
@@ -28,20 +23,16 @@ class UnsafeNativeDriver:
         if len(lines) != 1:
             raise ValueError('Некорректный ответ native bridge; результат операции не подтверждён.')
         value = json.loads(lines[0])
-        if not isinstance(value, dict) or value.get('disposition') not in ('observed', 'not_started', 'completed', 'ambiguous', 'accepted'):
+        if not isinstance(value, dict) or value.get('disposition') not in ('observed', 'not_started'):
             raise ValueError('Неизвестное состояние native bridge.')
         return value
 
-    def inspect(self, tid, origin):
-        return self.call(['inspect', tid, origin], 35)
-
     def observe(self, tid):
+        if os.name == 'nt':
+            # Avoid a native process and a three-second timeout per chat when Desktop IPC is absent.
+            import ctypes
+            wait = ctypes.WinDLL('kernel32', use_last_error=True).WaitNamedPipeW
+            wait.argtypes = (ctypes.c_wchar_p, ctypes.c_ulong)
+            if not wait(r'\\.\pipe\codex-ipc', 1) and ctypes.get_last_error() == 2:
+                return {'disposition': 'not_started', 'detail': 'Канал Codex Desktop недоступен.'}
         return self.call(['observe', tid, '-'], 7)
-
-    def remind(self, tid, owner, percent, context_key):
-        if self.data is None:
-            raise ValueError('Для напоминания нужно явное хранилище Keeper.')
-        return self.call(['remind', tid, owner, str(percent), context_key, str(self.data)], 30)
-
-    def run_native(self, tid, origin, owner):
-        return self.call(['compact', tid, origin, owner, '--accept-known-race'], 120)

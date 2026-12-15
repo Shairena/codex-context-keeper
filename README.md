@@ -12,9 +12,18 @@ MIT-only**. Preserve both license files and the runtime notices in `licenses/`.
 
 ## Run
 
-Version 0.3.10 keeps self-request and external-launch compaction permissions off
-on every connection and uses neutral per-chat controls. Live counters, context
-reminders, compressed transcripts and memo restoration remain available.
+Version 0.3.18 supports context window configuration, local archives,
+memo restoration and in-turn reminders. The native bridge is read-only.
+
+On Windows, minimizing the window or clicking **×** hides it in the
+notification area. Look under the arrow beside the clock for the mint
+bookmark. Click it to restore Keeper. Right-click and choose **Выход** to
+stop the desktop app after the current operation finishes. While hidden,
+automatic sync continues. Starting the app again for the same data folder
+normally restores the existing window. Use `ContextKeeper.exe --tray` to
+start hidden. If Windows cannot create a tray icon, the window stays
+accessible and **×** exits the app. Linux retains its normal window controls.
+
 Missing/unreadable Codex databases leave the window open with an explicit source
 error and a retry button. Saved connections/archives remain visible without
 invented project membership; source-dependent sync/connect and automatic reminders
@@ -24,9 +33,6 @@ Keeper validates it read-only, saves the GUI default in `data/gui-source.json`
 and restarts its window with fresh source/native-settings state. Existing
 archives/connections remain; explicit `--codex-home` wins on each launch.
 External MCP and hook arguments are not silently rewritten by this GUI setting.
-Queued compaction requests are bound to their originating Codex home. Another
-home, or an older request without that binding, cannot dispatch automatically;
-use a new explicit request if needed. Folder selection does not grant permission.
 Archive synchronization reports processed and failed/unavailable counts;
 unavailable transcripts are not presented as successfully updated. Status text
 wraps to the actual window width in a reserved footer.
@@ -81,41 +87,67 @@ retained verbatim in `source.jsonl` rather than invented as conversation text.
 This is a full archive of the available rollout, not a claim to possess all
 historical server data. Source truncation/replacement fails closed and keeps the
 old archive. Malformed complete records stop synchronization without resetting
-state. Registry/archive writes use atomic replacement and OS-held file leases;
-process death releases the lease automatically. The small lock file remains
-and must not be deleted to unlock an active process. Power-loss filesystem
-durability is not established. Large changed files are read/regenerated in
-memory; no cloud upload occurs and this is not a scalable archival server.
+state. The registry and derived views use atomic replacement under a writer
+lease. Existing plain and Zstandard transcript copies receive only complete
+new records in place. Packed appends use one checksummed frame per batch.
+Keeper rechecks the Codex prefix against the saved SHA-256 even on growth.
+With an unchanged verified archive it can skip rereading the archive itself.
+A new Store validates the archived bytes again.
+
+Before an append Keeper stages the suffix and rollback information in
+.keeper-append in the chat folder. Leave it intact after interruption.
+Until the registry commits, search, history and hooks read the previous
+saved versions. The next sync checks the file identity and appended bytes and uses the
+registry commit to decide whether to retain or roll back the batch.
+Unexpected bytes stop recovery for manual review. Derived views can still
+need temporary copies. The small OS lease file remains after process exit.
+Power-loss filesystem durability is not established.
+
 Unchanged warm archives use per-Store file signatures (identity, size and
 modification/change timestamps), including derived files. A new Store always
 validates cold sources. Source/derived changes invalidate the fast path. This
 is local file-change detection, not protection against an adversary deliberately
 rewriting files while preserving all metadata.
 
+If the live Desktop endpoint is unavailable, the GUI and management
+counter may show a separately timestamped last recorded usage from a
+complete token_count event in the last 2 MiB of a plain rollout. It
+appears as last_recorded with available=false. The counter itself only reports measurements. A compacted event invalidates an older reading.
+
+## Archive storage
+
+Open **Архиватор…** to pack selected chats, selected project groups or all
+connected chats. For one transcript select one chat, open **Архиватор…**,
+leave **Только source.jsonl** selected and choose **Упаковать** or
+**Распаковать**. The second option handles compacted-view.json alone.
+Choose **Оба файла** for both Keeper copies. The management tool
+archive_storage(thread_ids, action, file) accepts pack or unpack and
+file values source.jsonl, compacted-view.json or both. Omitting file
+keeps the previous MCP behavior of processing both files. Eligible files of at
+least 1 MiB use checksummed Zstandard frames with a .zst suffix when
+smaller. Existing history, search indexes, notes, memos, bookmarks
+and Codex originals remain directly accessible.
+
+Conversion verifies the decoded length and SHA-256 before switching files.
+Each file commits separately. When conversion is interrupted, retry the
+same operation. Conflicting copies are kept for manual review. Packed
+files stay packed across sync. Unpacking requires space for a full
+uncompressed copy. Use the current version for sync on packed archives.
+
 ## Context controls
 
-**Прочитать из Codex**, **Сохранить**, **Вернуть стандартные** operate on the
-two native user-layer keys `model_context_window` and
-`model_auto_compact_token_limit` through `config/read` / `config/batchWrite`.
-Writes use `expectedVersion`, touch only changed keys and reread confirmation.
-Reset sends explicit removals only for existing overrides. No writes happen
-at startup, row selection, synchronization or during development smoke.
-These overrides are GLOBAL. Effective app-server configuration is separate
-from an observed chat's last measurement. Applying to already-live sessions is
-not established. A larger configured window cannot expand model capacity and
-does not imply that all available tokens are consumed.
+**Прочитать из Codex**, **Сохранить**, and **Вернуть стандартный размер**
+operate only on the user-layer model_context_window setting through
+config/read and config/batchWrite. Writes use the expected version and
+read back the result. Existing sessions can keep their previous window.
 
 A context-read request made during archive work is queued once and starts when
 the current operation finishes. Later edits to the input fields are preserved.
 Save/reset clearly require the current operation/read to finish; they are never
 silently queued or applied without their existing confirmation.
 
-The per-thread preparation threshold is an advisory warning based on the latest
-available measurement, not a true model window or an automatic compact trigger.
-The installed protocol has `config` on `thread/start` and `thread/resume`, but
-live Desktop-owner application of both limits has not been verified. The app
-does not offer a misleading per-thread override button or rewrite globals when
-selecting chats. No independent competing `thread/resume` owner is started.
+The per-thread token threshold is advisory in the window. The separate
+percentage reminder is delivered by the trusted Codex hooks.
 
 ## Optional restoration hook
 
@@ -153,7 +185,7 @@ spellings of that file are accepted, while a different or missing file fails
 closed.
 Optional private exclusions are loaded from
 `context-keeper-protected-threads.json` in the selected Codex home: a JSON array
-of thread UUID strings. Excluded chats cannot be registered, synced or compacted.
+of thread UUID strings. Excluded chats cannot be registered or synced.
 This local file must never be published. Malformed protection settings stop the
 operation rather than silently disabling protection. No personal IDs are built in.
 Quotes are JSON data with original attribution and an explicit untrusted-data
@@ -162,21 +194,28 @@ cannot change that transport's privilege; this is why stored text is explicitly
 data, not trusted instructions. Selected search hits are manual-preview-only;
 automatic history restoration contains active bookmarks, never entire history.
 Default restoration budget is 6000 characters, configurable 1000–32000. Whole
-entries are omitted visibly, never cut. Hooks are off by default, and no actual
-hook configuration was edited during development.
+entries are omitted visibly, never cut. Hooks require explicit configuration and trust.
 
 ## Management MCP
 
 `ContextKeeperHook.exe --mcp-management --data <installed-data> --codex-home <home>`
-exposes seven stdio tools: `list_available_chats`, `list_connected_chats`,
+exposes `list_available_chats`, `list_connected_chats`,
 `connect_chats(thread_ids)`, `disconnect_chats(thread_ids)`, `organize_archives()`,
-`get_context_status(thread_id)` and `configure_context_warnings(...)`. This is explicit
+`archive_storage(thread_ids, action, file)`,
+`get_context_status(thread_id)`, `configure_context_warnings(...)`,
+`append_chat_note(thread_id, text)` and `save_chat_memo(thread_id, text)`. This is explicit
 local administration, without authenticated per-chat caller identity. Configure
 it only for trusted clients. Lists contain metadata, not transcript contents.
+
+Use the intended connected chat’s UUID from `list_connected_chats` or its
+`codex://threads/...` link. Append adds to the existing `notes.md` in UTF-8.
+Save writes the complete new `memo.md` and retains changed, nonempty previous
+contents in a sibling `memo.md.backup-*` file. The tools accept nonblank
+text up to 32000 characters, return a save receipt and keep the chat's
+restoration settings. Protected and disconnected chats cannot be edited
+through these tools. No note or memo text is returned to the client.
 Connection uses the same archive/registration code as the GUI and enables
-preservation/reminder switches by default; both compaction permissions stay off. This process
-does not create a compaction queue/worker or install/trust hooks. Another GUI or
-compaction worker may later dispatch existing requests after connection consent.
+preservation and reminder switches by default. Review hook trust separately.
 Disconnect requires explicit IDs, backs up the registry and preserves original
 Codex chats and archive folders. Reconnection restores the same archive folder
 and notes, including after title changes, with an ownership check.
@@ -220,61 +259,42 @@ Configuration is not proof of connection in an already-open chat. Verify the
 actual tool inventory after the client's supported MCP reload/reconnect.
 Official setup: https://learn.chatgpt.com/docs/extend/mcp (accessed 2026-11-01).
 
-## Optional after-turn compaction
+## Connecting chats
 
-Self-request and external-launch permissions are both off by default. Connecting
-or reconnecting through either GUI or management MCP applies those off defaults.
-Preservation, auto-restore and context reminders are enabled separately.
+**Выбрать чаты…** labels connected chats and only adds new or incomplete
+connections. Selecting a project preserves individual settings on existing
+connections. A failed initial archive sync can be retried from the picker.
+Open **Поиск в истории** for the selected chat's search results.
 
-In **Восстановление после сжатия**, **Самосжатие** permits requests from the
-selected chat and **Удалённое сжатие** permits external execution. Both gates are
-required to perform compaction. Enabling either uses a simple per-chat confirmation.
-The stored fields `allow_compaction` and `unsafe_native_compaction` retain their
-legacy names for compatibility. Starting the app alone does not erase existing
-explicit permissions; operators can disable them in the GUI.
-
-A bound server runs with `--mcp --bound-thread UUID --data PATH --codex-home PATH`.
-The configuration button shows examples without changing the client's config.
-Stdio binding is explicit; it does not authenticate the actual chat caller.
-
-- `request_compaction_after_turn(origin_turn_id)` queues the request immediately;
-  execution waits for the completed originating turn and live idle. The
-  originating turn must exist in that bound chat's source.
-- `get_compaction_request(request_id)` reports durable state.
-- `cancel_compaction_request(request_id)` cancels before dispatch.
-
-The worker rechecks permissions, owner, originating completion and idle before
-submitting. Native completion requires a new completed item/turn and idle; ACK
-alone is not completion. Ambiguous possible submission is never automatically
-retried. Withdrawing permission cannot recall an already submitted operation.
-External idle checks are not atomic with concurrent human input.
-
-**Выбрать чаты…** groups explicit local project memberships and projectless chats.
+The picker and registered list prefer explicit assignments, exclusions and
+sidebar memberships. When a local Desktop chat lacks project metadata, a
+unique registered project root or a verified Codex Git worktree backlink can
+supply the group. Ambiguous roots and unrelated folders stay unassigned.
+Grouping never moves existing archive files. Single-chat actions require
+exactly one completed connection. While a first sync is pending, the chat
+can be retried from the picker and is excluded from connected-chat
+operations. Imports stop if the document has changed since confirmation.
 Project and individual selections are supported. Only named chats with available
 plain/compressed transcripts are offered; protected entries are disabled.
 Connection preserves notes, bookmarks, folders, thresholds and restoration limits,
-synchronizes originals and leaves both compaction permissions off. Partial failures
-are reported per chat; canceling the picker changes nothing. A separate restoration
-hook/trust setup is still required. Connection never compacts, changes model limits
-or creates a per-chat compaction MCP attachment. Original sources remain read-only.
+synchronizes originals and reports partial failures per chat.
+Original sources remain read-only.
 
 ## Build and verification
 
 `build.ps1` uses .NET 9 SDK to publish a self-contained native bridge and a local
 venv with pinned PyInstaller 6.22.3 for the GUI and console hook/MCP EXEs.
-End users do not need Python or .NET installed. `python -B smoke.py` is only a narrow synthetic local
-smoke. Private review artifacts and real-chat logs are intentionally excluded
-from the public repository. Synthetic smoke does not establish atomicity of external native submission.
+End users do not need Python or .NET installed for the packaged Windows app.
+See [PUBLIC_REVIEW.md](PUBLIC_REVIEW.md) for the installation checks.
 
 ## Provenance and sources
 
-Global configuration RPC is a fresh implementation. Version 0.2 native bridge
-includes UNMODIFIED Task Overseer `CodexContextStream.cs` and
-`CodexContextSnapshot.cs` under `bridge/Reference`, copyrighted by WSSAWER and
-governed by LicenseRef-WSSAWER-Noncommercial-1.0. This local personal-use package
-preserves that license as REFERENCE-LICENSE.txt; those components are NOT offered
-as unrestricted commercial code. Keeper bridge wrapper/queue/UI changes are
-identified separately; existing Task Overseer installation is not modified.
+The global configuration RPC is a fresh implementation. The bridge includes
+WSSAWER's Task Overseer code under `bridge/Reference`. The Keeper adaptation
+removes the compaction and message submission methods from `CodexContextStream.cs`.
+`CodexContextSnapshot.cs` retains its original implementation. Both are
+covered by LicenseRef-WSSAWER-Noncommercial-1.0, preserved in
+`bridge/REFERENCE-LICENSE.txt`. Keep the license and attribution with copies.
 The marker algorithm was adapted from an earlier local prototype by the same
 project owner; no private prototype files or state are distributed.
 
@@ -284,56 +304,33 @@ Official sources accessed 2026-10-14:
   context transport and additionalContextLimit.
 - https://learn.chatgpt.com/docs/config-file/config-reference — native limits.
 
-Installed `codex.exe app-server generate-ts --experimental` output in ignored
-`review_artifacts/protocol` establishes this version's request shapes only.
-Only the explicitly user-authorized disposable test chat is used for live native
-checks. Other real conversations, private notes/store and Task Overseer
-secrets are excluded. Actual global values and existing hooks were not changed.
-# Compressed Codex transcripts (2026-11-10)
+Windows notification area references (accessed 2026-12-15)
+- https://learn.microsoft.com/en-us/windows/win32/shell/notification-area
+- https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw
+- https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenu
 
-## Live context counter and reminders
+## In-turn context reminders
 
-The **Живой контекст и предупреждения** tab displays used/window/remaining tokens,
-percentage and observation time from the existing Codex Desktop owner. It never
-substitutes configured limits, cumulative expenditure or a stale rollout record.
-The metric is a point-in-time observation, not a prediction of the next request
-or an independent measurement of model capacity. Unknown/unloaded chats remain
-explicitly unavailable and are never resumed for monitoring.
+The desktop counter reads the optional native observer or displays the
+timestamped last recorded usage. The observer never initiates a user turn.
+The percentage threshold defaults to 90 and can be changed per chat.
 
-Per-chat reminders default to 90% when connecting a chat and may be disabled or
-reconfigured in the GUI or `configure_context_warnings` MCP tool. The GUI also
-offers explicit bulk configuration. `get_context_status` returns a fresh counter
-for one registered chat without sending messages or compacting. The connected
-list includes reminder settings and last monitoring state.
+In **Хуки и памятка** use **Установить хуки…** and review each new
+handler through Codex /hooks. UserPromptSubmit checks the last valid
+local token_count when submitting a message. PostToolUse checks after
+a tool call, asynchronously. For a registered, enabled, unprotected
+chat at or above threshold the hook supplies an additionalContext
+reminder to update its memo. The window can be closed. An idle chat
+waits until its next eligible event. The reminder enters model context
+without starting a separate user turn.
 
-Monitoring runs only while Keeper GUI is open, independently from archive work.
-At most four bounded native probes run at once, followed by a 30-second wait.
-Reminders require a live idle owner and a known occupied-context/window ratio;
-the sender rechecks owner, idle, threshold and context epoch immediately before
-submitting. Like existing native IPC, this is not an atomic guarantee against
-concurrent human input. The reminder is a normal chat message and may receive a
-model reply. It asks to update the memo and explicitly does not request compaction.
+A per-chat lease and a receipt under data/warning-hooks suppress
+duplicate output for the same threshold and window. The trusted
+SessionStart restoration handler re-arms delivery after a compact
+event. The receipt confirms output generation only. Missing timestamps,
+a missing matching plain transcript, a compacted record after the last
+measurement, or no usable sample in the final 2 MiB leave the hook silent.
+The hook does not retain the user prompt, arguments or output of a tool.
 
-`context-warnings.json` stores bounded per-registered-chat observations and the
-latest send intent. A single OS lease prevents competing watchers. An intent is
-committed before sending; accepted/uncertain intents are not repeated in the same
-observed context/threshold, including after restart. A confirmed no-send can retry.
-A changed completed-compaction fingerprint/window re-arms the reminder. A usage
-dip or the reminder's own reply does not re-arm it. Uncertain delivery is reported,
-not automatically retried. Removing registrations prunes monitoring state.
-
-Keeper accepts local `.jsonl` and `.jsonl.zst` rollouts. It prefers an existing
-plain rollout, otherwise checks its exact compressed sibling. Decompression
-supports multiple frames and validates frame completion before replacing any
-archive; offsets and hashes refer to decompressed JSONL bytes. Corrupt, truncated
-or foreign-thread input leaves the previous archive intact. Source files are
-never decompressed in place or modified. Source/build installs require
-`zstandard==0.25.0`; packaged executables include it and its license notices.
-
-The picker shows named, nonarchived local chats with available transcripts and
-excludes subagents and automation/internal service threads. Explicit native/legacy project assignments take precedence;
-an unambiguous saved sidebar project membership is a fallback only when there
-is no assignment. Explicit projectless and remote-host markings remain binding.
-No project is inferred from a working directory. ChatGPT/cloud-only conversations
-without a local Codex transcript remain unsupported.
-
+Reference: [Codex hooks](https://learn.chatgpt.com/docs/hooks), accessed
+2026-12-15. The transcript schema is version-dependent.

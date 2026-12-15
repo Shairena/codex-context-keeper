@@ -1,18 +1,22 @@
 """Local thread archive and attributed, bounded preservation. No model calls."""
 from __future__ import annotations
-from contextlib import contextmanager, closing
+from contextlib import contextmanager, closing, nullcontext
 from datetime import datetime, timezone
 import hashlib
+import io
+from itertools import chain
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import tempfile
 import uuid
 import zstandard
 
 KEYS = ('history', 'memo', 'notes')
+DOCUMENT_TEXT_LIMIT = 32000
 
 
 def now():
@@ -115,7 +119,9 @@ def folder_name(title, tid):
 
 
 def thread_database(home):
-    files = sorted(Path(home).glob('state_*.sqlite'), key=lambda p: int(p.stem.split('_')[-1]), reverse=True)
+    files = sorted((p for p in Path(home).glob('state_*.sqlite')
+                    if p.stem[6:].isascii() and p.stem[6:].isdigit() and p.is_file()),
+                   key=lambda p: int(p.stem[6:]), reverse=True)
     if not files:
         raise ValueError('Не найдена локальная база Codex state_*.sqlite.')
     return sqlite3.connect(files[0].resolve().as_uri() + '?mode=ro', uri=True, timeout=2)
@@ -132,25 +138,36 @@ def transcript_path(value):
     return compressed if path.suffix != '.zst' and compressed.is_file() else None
 
 
-def read_transcript(path):
+def transcript_chunks(path):
     if path.suffix != '.zst':
-        return path.read_bytes()
-    parts, decoder = [], None
+        with path.open('rb') as source:
+            while chunk := source.read(1024 * 1024):
+                yield chunk
+        return
+    decoder = None
+    complete = False
     try:
         with path.open('rb') as source:
-            while chunk := source.read(131072):
+            while chunk := source.read(8192):
                 while chunk:
                     if decoder is None:
                         decoder = zstandard.ZstdDecompressor().decompressobj()
-                    parts.append(decoder.decompress(chunk))
+                    data = decoder.decompress(chunk)
+                    if data:
+                        yield data
                     chunk = decoder.unused_data if decoder.eof else b''
                     if decoder.eof:
+                        complete = True
                         decoder = None
-        if decoder is not None or not parts:
+        if decoder is not None or not complete:
             raise ValueError('Сжатая переписка оборвана или пуста; прежний архив сохранён.')
     except zstandard.ZstdError as exc:
         raise ValueError('Не удалось прочитать сжатую переписку; прежний архив сохранён.') from exc
-    return b''.join(parts)
+
+
+def read_transcript(path, *, stream=False):
+    chunks = transcript_chunks(path)
+    return chunks if stream else b''.join(chunks)
 
 
 def metadata(home, tid):
@@ -213,53 +230,449 @@ def marker_actions(text):
     return actions
 
 
-def parse_source(raw, tid):
-    lines = raw.splitlines(keepends=True)
-    if not lines or not lines[0].endswith(b'\n'):
-        raise ValueError('Нет полного заголовка источника.')
-    head = json.loads(lines[0])
-    if not isinstance(head, dict) or head.get('type') != 'session_meta' or head.get('payload', {}).get('id') != tid:
-        raise ValueError('Источник принадлежит другому чату.')
-    records = []
-    offset = 0
-    for line in lines:
-        if not line.endswith(b'\n'):
-            break
-        obj = json.loads(line)
-        if not isinstance(obj, dict) or not isinstance(obj.get('payload'), dict):
-            raise ValueError('Некорректная запись источника; архив сохранён без замены.')
-        records.append((offset, obj))
-        offset += len(line)
-    messages, views, observations = [], [], []
-    for pos, obj in records:
-        item, typ = obj['payload'], obj.get('type')
-        if typ == 'compacted':
-            views.append({'source_offset': pos, 'timestamp': obj.get('timestamp'), 'payload': item})
-        elif typ == 'event_msg' and item.get('type') == 'token_count':
-            info = item.get('info')
-            if isinstance(info, dict):
-                observations.append({'timestamp': obj.get('timestamp'), 'info': info})
-        elif typ == 'response_item' and item.get('type') == 'message':
-            content = item.get('content', [])
-            if not isinstance(content, list) or any(not isinstance(c, dict) for c in content):
-                raise ValueError('Некорректное содержимое сообщения.')
-            texts = [c.get('text', '') for c in content if c.get('type') in ('input_text', 'output_text')]
-            if any(not isinstance(t, str) for t in texts):
-                raise ValueError('Некорректный текст сообщения.')
-            if item.get('channel') == 'analysis':
-                continue  # Original bytes remain in source.jsonl; no reasoning reconstruction.
-            final = item.get('role') == 'user' or (item.get('role') == 'assistant'
-                    and item.get('phase') in (None, 'final_answer') and item.get('channel') in (None, 'final')
-                    and (item.get('phase') == 'final_answer' or item.get('channel') == 'final'))
-            messages.append(dict(source_offset=pos, timestamp=obj.get('timestamp'), id=item.get('id'),
-                role=item.get('role'), channel=item.get('channel'), phase=item.get('phase'),
-                text=''.join(texts), attachments=[c for c in content if c.get('type') not in ('input_text', 'output_text')],
-                bookmark_eligible=final))
-    return offset, messages, views, observations
+ARCHIVE_FILES = ('source.jsonl', 'history.jsonl', 'history.md', 'compacted-view.json', 'observed.json', 'bookmarks.json')
+
+
+PACKABLE = ('source.jsonl', 'compacted-view.json')
+
+
+def archive_file(folder, name):
+    plain = folder / name
+    if name in PACKABLE:
+        packed = folder / (name + '.zst')
+        if packed.exists():
+            if plain.exists():
+                raise ValueError(f'Найдены обе версии {name}. Повторите упаковку или распаковку для сверки.')
+            return packed
+    return plain
+
+
+def archive_signature(folder):
+    files = (archive_file(folder, name) for name in ARCHIVE_FILES)
+    return tuple(file_signature(path) if path.is_file() else None for path in files)
+
+
+def archive_reader(path):
+    if path.suffix == '.zst':
+        return io.BufferedReader(zstandard.open(path, 'rb'))
+    return path.open('rb')
+
+
+def content_identity(path):
+    digest = hashlib.sha256()
+    size = 0
+    for data in transcript_chunks(path):
+        size += len(data)
+        digest.update(data)
+    return size, digest.hexdigest()
+
+
+def convert_archive(source, target, expected_sha=None):
+    """Stream to a private file and verify the full decoded result before publication."""
+    digest = hashlib.sha256()
+    size = 0
+    with target.open('xb') as raw:
+        writer = (zstandard.ZstdCompressor(level=1, write_checksum=True).stream_writer(raw, closefd=False)
+                  if target.suffix == '.zst' else nullcontext(raw))
+        with writer as output:
+            for chunk in transcript_chunks(source):
+                digest.update(chunk)
+                size += len(chunk)
+                output.write(chunk)
+        raw.flush()
+        os.fsync(raw.fileno())
+    if expected_sha and digest.hexdigest() != expected_sha:
+        raise ValueError('Контрольная сумма архива расходится с реестром.')
+    if content_identity(target) != (size, digest.hexdigest()):
+        raise ValueError('Проверка содержимого архива не прошла.')
+    return size, digest.hexdigest()
+
+
+def stage_source(source, archived, stage, expected_sha, verified_size=None):
+    """Check the Codex prefix even on growth. Only stage complete new records."""
+    changed = 'Источник заменён или сокращён. Прежний архив сохранён; требуется ручная сверка.'
+    previous = 0
+    if archived.exists():
+        if archived.resolve() != archived or archived.stat().st_nlink != 1 or archived.samefile(source):
+            raise ValueError('Ожидается отдельная обычная копия переписки Keeper.')
+        if verified_size is None:
+            previous, actual = content_identity(archived)
+            if actual != expected_sha:
+                raise ValueError('Контрольная сумма переписки расходится с реестром.')
+        else:
+            previous = verified_size
+    digest = hashlib.sha256()
+    remaining = previous
+    end = previous
+    delta = stage / ('added' if previous else 'source.jsonl')
+    with delta.open('wb') as tail:
+        for chunk in read_transcript(source, stream=True):
+            if remaining:
+                n = min(len(chunk), remaining)
+                digest.update(chunk[:n])
+                remaining -= n
+                if not remaining and digest.hexdigest() != expected_sha:
+                    raise ValueError(changed)
+                chunk = chunk[n:]
+            if chunk:
+                tail.write(chunk)
+                newline = chunk.rfind(b'\n')
+                if newline >= 0:
+                    end = previous + tail.tell() - len(chunk) + newline + 1
+        if remaining:
+            raise ValueError(changed)
+        if not end:
+            raise ValueError('Нет полного заголовка источника.')
+        tail.truncate(end - previous)
+        tail.flush()
+        os.fsync(tail.fileno())
+    with delta.open('rb') as tail:
+        while chunk := tail.read(1024 * 1024):
+            digest.update(chunk)
+    if previous and end > previous and archived.suffix == '.zst':
+        convert_archive(delta, stage / 'added.zst')
+    return end, digest.hexdigest()
+
+
+APPEND_DIR = '.keeper-append'
+
+
+def require_settled(folder):
+    if (folder / APPEND_DIR).exists():
+        raise ValueError('Есть незавершённое обновление. Сначала обновите архив чата.')
+
+
+@contextmanager
+def committed_view(store, tid, name):
+    """Readers never take the writer lease or expose a pending batch."""
+    if name not in ('history.jsonl', 'history.md', 'bookmarks.json'):
+        raise ValueError('Выберите историю или закладки.')
+    folder = store.folder(tid)
+    pending = folder / APPEND_DIR
+
+    def visible():
+        if pending.exists():
+            if pending.resolve() != pending:
+                raise ValueError('Неверный путь журнала обновления.')
+            info = read_json(pending / 'intent.json')
+            digest = store.registry()['chats'][tid].get('source_sha256')
+            if info['tid'] != tid or digest not in (info['old'], info['new']):
+                raise ValueError('Журнал обновления расходится с реестром.')
+            if digest == info['old'] and name in info['views']:
+                return pending / name
+        return folder / name
+
+    # Publication or rollback can move the journal between lookup and open.
+    for _ in range(3):
+        try:
+            stream = visible().open(encoding='utf-8-sig')
+        except FileNotFoundError:
+            continue
+        with stream:
+            try:
+                if not os.path.samestat(os.fstat(stream.fileno()), visible().stat()):
+                    continue
+            except FileNotFoundError:
+                continue
+            yield stream
+            return
+    raise ValueError('Не удалось открыть сохранённую версию. Повторите после обновления архива.')
+
+
+def check_tail(stream, offset, tail, *, complete):
+    size = stream.seek(0, os.SEEK_END) - offset
+    expected = tail.stat().st_size
+    if not 0 <= size <= expected or (complete and size != expected):
+        raise ValueError('Неожиданный размер переписки. Требуется сверка архива.')
+    stream.seek(offset)
+    with tail.open('rb') as data:
+        while size:
+            block = data.read(min(size, 1024 * 1024))
+            if not block or stream.read(len(block)) != block:
+                raise ValueError('Продолжение переписки отличается. Требуется сверка архива.')
+            size -= len(block)
+
+
+def checked_archive(stream, target, info):
+    st = os.fstat(stream.fileno())
+    if (target.resolve() != target or st.st_nlink != 1
+            or [st.st_dev, st.st_ino] != info['identity']):
+        raise ValueError('Архив заменён. Требуется ручная сверка.')
+
+
+def recover_append(folder, tid, registry, stage):
+    """Under the writer lease, the registry digest decides commit or rollback."""
+    pending = folder / APPEND_DIR
+    if not pending.exists():
+        return
+    if pending.resolve() != pending:
+        raise ValueError('Неверный путь журнала обновления.')
+    info = read_json(pending / 'intent.json')
+    target = archive_file(folder, 'source.jsonl')
+    current = registry['chats'][tid].get('source_sha256')
+    old, new = info['old'], info['new']
+    if (info['tid'] != tid or target.name != info['target'] or current not in (old, new)
+            or old == new or not old or not new or info['offset'] <= 0):
+        raise ValueError('Журнал обновления расходится с реестром. Требуется сверка архива.')
+    allowed = {*ARCHIVE_FILES[1:], 'compacted-view.json.zst'}
+    backups = {name for name, existed in info['views'].items() if existed}
+    if (not set(info['views']) <= allowed or not all(type(v) is bool for v in info['views'].values())
+            or {p.name for p in pending.iterdir()} != backups | {'intent.json', 'tail'}
+            or any(not p.is_file() or p.resolve() != p for p in pending.iterdir())):
+        raise ValueError('Неверный состав журнала обновления. Требуется сверка архива.')
+    with target.open('r+b') as out:
+        checked_archive(out, target, info)
+        check_tail(out, info['offset'], pending / 'tail', complete=current == new)
+        if current == old:
+            out.truncate(info['offset'])
+            out.flush()
+            os.fsync(out.fileno())
+    if current == old:
+        for name, existed in info['views'].items():
+            dest = folder / name
+            backup = pending / name
+            if not existed:
+                dest.unlink(missing_ok=True)
+            elif not dest.exists() or not backup.samefile(dest):
+                restored = stage / ('restore-' + name)
+                shutil.copyfile(backup, restored)
+                os.replace(restored, dest)
+    os.replace(pending, stage / 'settled')
+
+
+def append_tail(target, info, tail):
+    with target.open('r+b') as out:
+        checked_archive(out, target, info)
+        if out.seek(0, os.SEEK_END) != info['offset']:
+            raise ValueError('Изменился размер архива.')
+        with tail.open('rb') as data:
+            shutil.copyfileobj(data, out, length=1024 * 1024)
+        out.flush()
+        os.fsync(out.fileno())
+        check_tail(out, info['offset'], tail, complete=True)
+
+
+def publish_append(stage, folder, registry, tid, old):
+    """Journal only the encoded suffix and the previous derived views, never the source."""
+    require_settled(folder)
+    target = archive_file(folder, 'source.jsonl')
+    st = target.stat()
+    info = dict(tid=tid, target=target.name, identity=[st.st_dev, st.st_ino], offset=st.st_size,
+                old=old, new=registry['chats'][tid]['source_sha256'], views={})
+    journal = stage / 'journal'
+    journal.mkdir()
+    tail = stage / ('added.zst' if target.suffix == '.zst' else 'added')
+    os.replace(tail, journal / 'tail')
+    for key in ARCHIVE_FILES[1:]:
+        incoming = archive_file(stage, key)
+        if incoming.exists():
+            name = incoming.name
+            dest = folder / name
+            info['views'][name] = dest.exists()
+            if dest.exists():
+                try:
+                    os.link(dest, journal / name)
+                except OSError:
+                    shutil.copyfile(dest, journal / name)
+    write_json(journal / 'intent.json', info)
+    pending = folder / APPEND_DIR
+    os.replace(journal, pending)
+    try:
+        append_tail(target, info, pending / 'tail')
+        for name in info['views']:
+            os.replace(stage / name, folder / name)
+        write_json(stage.parent / 'registry.json', registry)
+    except BaseException:
+        recover_append(folder, tid, read_json(stage.parent / 'registry.json'), stage)
+        raise
+    os.replace(pending, stage / 'settled')
+
+
+def publish_archive(stage, folder, registry):
+    """Keep the previous files until the registry commit succeeds."""
+    previous = stage / 'previous'
+    previous.mkdir()
+    published = []
+    try:
+        for name in ARCHIVE_FILES:
+            incoming = archive_file(stage, name)
+            if not incoming.exists():
+                continue
+            name = incoming.name
+            target = folder / name
+            if target.exists():
+                try:
+                    os.link(target, previous / name)
+                except OSError:
+                    # Filesystems without hard links need a private rollback copy.
+                    shutil.copyfile(target, previous / name)
+            os.replace(incoming, target)
+            published.append(name)
+        write_json(stage.parent / 'registry.json', registry)
+    except BaseException:
+        failures = []
+        for name in reversed(published):
+            backup = previous / name
+            try:
+                if backup.exists():
+                    os.replace(backup, folder / name)
+                else:
+                    (folder / name).unlink(missing_ok=True)
+            except OSError:
+                failures.append(name)
+        if failures:
+            recovery = stage.parent / ('.recovery-' + uuid.uuid4().hex)
+            previous.rename(recovery)
+            raise RuntimeError(f'Архив не удалось полностью вернуть. Предыдущие файлы: {recovery}')
+        raise
+
+
+def message_record(item, obj, pos):
+    content = item.get('content', [])
+    if not isinstance(content, list) or any(not isinstance(c, dict) for c in content):
+        raise ValueError('Некорректное содержимое сообщения.')
+    texts = [c.get('text', '') for c in content if c.get('type') in ('input_text', 'output_text')]
+    if any(not isinstance(t, str) for t in texts):
+        raise ValueError('Некорректный текст сообщения.')
+    if item.get('channel') == 'analysis':
+        return None  # Original bytes remain in source.jsonl; no reasoning reconstruction.
+    final = item.get('role') == 'user' or (item.get('role') == 'assistant'
+            and item.get('phase') in (None, 'final_answer') and item.get('channel') in (None, 'final')
+            and (item.get('phase') == 'final_answer' or item.get('channel') == 'final'))
+    return dict(source_offset=pos, timestamp=obj.get('timestamp'), id=item.get('id'),
+        role=item.get('role'), channel=item.get('channel'), phase=item.get('phase'),
+        text=''.join(texts), attachments=[c for c in content if c.get('type') not in ('input_text', 'output_text')],
+        bookmark_eligible=final)
+
+
+def apply_markers(state, msg):
+    if msg['source_offset'] < state['offset'] or not msg['bookmark_eligible']:
+        return
+    try:
+        actions = marker_actions(msg['text'])
+        if len(set(state['entries']) | {a[1] for a in actions}) > 100:
+            raise ValueError('Лимит: 100 ID закладок, включая снятые.')
+        for action, key, text in actions:
+            state['entries'][key] = dict(active=action == 'set', text=text,
+                author=msg['role'], timestamp=msg['timestamp'], source_offset=msg['source_offset'], message_id=msg['id'])
+    except ValueError as exc:
+        state['warnings'].append({'offset': msg['source_offset'], 'error': str(exc)})
+
+
+def stage_history(raw_path, stage, tid, state, previous=None):
+    messages = views = offset = 0
+    observation = {}
+    if previous:
+        folder, messages, views = previous
+        offset = state['offset']
+        observation = read_json(folder / 'observed.json')
+        for name in ('history.jsonl', 'history.md'):
+            shutil.copyfile(folder / name, stage / name)
+    has_delta = (stage / 'added').is_file()
+    tail = (stage / 'added').open('rb') if has_delta and not previous else nullcontext(())
+    with (tail as extra, archive_reader(stage / 'added' if previous and has_delta else raw_path) as raw,
+          (stage / 'history.jsonl').open('a', encoding='utf-8', newline='\n') as history,
+          (stage / 'history.md').open('a', encoding='utf-8', newline='\n') as markdown,
+          (stage / 'compacted-view.json').open('w', encoding='utf-8', newline='\n') as compacted):
+        if offset and not has_delta:
+            raw.seek(offset)
+        if not previous:
+            markdown.write('# Доступная исходная переписка\n\nПорядок соответствует локальному JSONL. '
+                'Это не текущий контекст модели. Недоступные сообщения не восстановлены; '
+                'opaque reasoning не расшифровывается. Вложения — ссылки, без копирования файлов.\n\n')
+        compacted.write('[')
+        copied_views = False
+        for line in chain(raw, extra):
+            pos = offset
+            offset += len(line)
+            obj = json.loads(line)
+            if not isinstance(obj, dict) or not isinstance(obj.get('payload'), dict):
+                raise ValueError('Некорректная запись источника; архив сохранён без замены.')
+            item, typ = obj['payload'], obj.get('type')
+            if pos == 0 and (typ != 'session_meta' or item.get('id') != tid):
+                raise ValueError('Источник принадлежит другому чату.')
+            if typ == 'compacted':
+                if previous and views and not copied_views:
+                    # Reuse the array written by this Store. The framing is [ ... ] followed by LF.
+                    with archive_reader(archive_file(folder, 'compacted-view.json')) as prior:
+                        if prior.read(1) != b'[':
+                            raise ValueError('Неверный формат истории сжатий.')
+                        compacted.flush()
+                        shutil.copyfileobj(prior, compacted.buffer)
+                        compacted.buffer.seek(-2, os.SEEK_CUR)
+                        compacted.buffer.truncate()
+                    copied_views = True
+                if views:
+                    compacted.write(',')
+                json.dump({'source_offset': pos, 'timestamp': obj.get('timestamp'), 'payload': item},
+                          compacted, ensure_ascii=False)
+                views += 1
+            elif typ == 'event_msg' and item.get('type') == 'token_count' and isinstance(item.get('info'), dict):
+                observation = {'timestamp': obj.get('timestamp'), 'info': item['info']}
+            elif typ == 'response_item' and item.get('type') == 'message':
+                msg = message_record(item, obj, pos)
+                if msg is None:
+                    continue
+                apply_markers(state, msg)
+                messages += 1
+                history.write(json.dumps(msg, ensure_ascii=False) + '\n')
+                markdown.write(f"## {messages}. {msg['role']} | {msg['timestamp']} | offset {pos}\n\n{msg['text']}\n\n")
+                if msg['attachments']:
+                    markdown.write('Вложения: ' + json.dumps(msg['attachments'], ensure_ascii=False) + '\n\n')
+        compacted.write(']\n')
+        for stream in (history, markdown, compacted):
+            stream.flush()
+            os.fsync(stream.fileno())
+    if previous and views == previous[2]:
+        (stage / 'compacted-view.json').unlink()
+    write_json(stage / 'observed.json', observation)
+    state['offset'] = offset
+    write_json(stage / 'bookmarks.json', state)
+    return messages, views
 
 
 class TranscriptUnavailable(FileNotFoundError):
     """The current Codex metadata does not point to an available transcript."""
+
+
+def project_root_key(value):
+    """Match registered root paths without traversing unrelated workspaces."""
+    if not isinstance(value, str) or not value:
+        return None
+    if os.name == 'nt':
+        value = value.removeprefix('\\\\?\\')
+    return os.path.normcase(os.path.normpath(value)) if os.path.isabs(value) else None
+
+
+def workspace_project(cwd, roots, home):
+    key = project_root_key(cwd)
+    if not key:
+        return None
+    matches = roots.get(key, set())
+    if not matches:
+        # Only follow a local Codex worktree whose Git metadata points back to it.
+        folder = Path(key)
+        if not folder.is_relative_to(home / 'worktrees'):
+            return None
+        try:
+            gitfile = folder / '.git'
+            if not gitfile.is_file() or gitfile.stat().st_size > 8192:
+                return None
+            line = gitfile.read_text('utf-8').strip()
+            if not line.startswith('gitdir: '):
+                return None
+            gitdir = Path(line[8:])
+            if gitdir.parent.name != 'worktrees' or gitdir.parent.parent.name != '.git':
+                return None
+            matches = roots.get(project_root_key(str(gitdir.parent.parent.parent)), set())
+            if len(matches) != 1 or not gitdir.is_absolute():
+                return None
+            reverse = gitdir / 'gitdir'
+            if reverse.stat().st_size > 8192 or project_root_key(reverse.read_text('utf-8').strip()) != project_root_key(str(gitfile)):
+                return None
+        except (OSError, ValueError):
+            return None
+    return next(iter(matches)) if len(matches) == 1 else None
 
 
 class Store:
@@ -279,9 +692,15 @@ class Store:
             raise ValueError('Несовместимый реестр.')
         return value
 
+    def connected_chats(self):
+        return {tid: row for tid, row in self.registry()['chats'].items()
+                if not row.get('connection_pending')}
+
     def folder(self, tid):
         tid = thread_id(tid)
-        row = self.registry()['chats'][tid]
+        return self._folder(tid, self.registry()['chats'][tid])
+
+    def _folder(self, tid, row):
         path = self.archive_path(row['folder'])
         if not path.exists() and row.get('moving_to'):
             target = self.archive_path(row['moving_to'])
@@ -308,8 +727,53 @@ class Store:
             groups[key] = folder_name(name, hashlib.sha256(key.encode()).hexdigest()[:12])
         return str(Path('archives') / groups[key] / folder_name(title, tid))
 
+    def document_path(self, tid, document):
+        if document not in ('notes', 'memo'):
+            raise ValueError('Неизвестный документ.')
+        if tid in protected_threads(self.home):
+            raise ValueError('Этот чат исключён локальными настройками защиты.')
+        row = self.connected_chats().get(tid)
+        if row is None:
+            raise ValueError('Чат не подключён к Context Keeper.')
+        folder = self._folder(tid, row)
+        if read_json(folder / 'bookmarks.json').get('thread_id') != tid:
+            raise ValueError('Архив принадлежит другому чату.')
+        path = folder / (document + '.md')
+        if path.resolve() != path or (path.exists() and not path.is_file()):
+            raise ValueError('Ожидается обычный файл в архиве выбранного чата.')
+        return path
+
+    def save_chat_document(self, value, document, text):
+        """Append notes or replace a memo with a backup in the owned archive."""
+        if (not isinstance(text, str) or not text.strip() or '\x00' in text
+                or len(text) > DOCUMENT_TEXT_LIMIT):
+            raise ValueError(f'Нужен непустой текст до {DOCUMENT_TEXT_LIMIT} символов.')
+        tid = thread_id(value)
+        content = text.encode('utf-8')
+        with lock(self.root):
+            path = self.document_path(tid, document)
+            folder = path.parent
+            previous = path.read_bytes() if path.is_file() else b''
+            backup = None
+            if document == 'notes':
+                try:
+                    existing = previous.decode('utf-8-sig')
+                except UnicodeDecodeError:
+                    raise ValueError('Заметки не в UTF-8. Сохранение остановлено, исходный файл сохранён.') from None
+                separator = b''
+                if existing and not existing.endswith(('\n\n', '\r\n\r\n')):
+                    separator = b'\n' if existing.endswith('\n') else b'\n\n'
+                atomic(path, previous + separator + content)
+            elif content != previous:
+                if previous:
+                    backup = path.name + '.backup-' + uuid.uuid4().hex
+                    atomic(folder / backup, previous)
+                atomic(path, content)
+        return {'thread_id': tid, 'file': path.name,
+                'action': 'appended' if document == 'notes' else 'saved', 'backup': backup}
+
     def projects(self):
-        """Read explicit Desktop memberships; cwd alone is not membership."""
+        """Prefer explicit Desktop metadata, then a unique registered Desktop root."""
         state_path = self.home / '.codex-global-state.json'
         state = read_json(state_path) if state_path.exists() else {}
         local = state.get('local-projects', {})
@@ -328,16 +792,25 @@ class Store:
                 raise ValueError('Несовместимый список чатов проекта Codex.')
             for tid in order.get('threadIds', []):
                 ordered_memberships.setdefault(tid, set()).add(aliases.get(pid, pid))
+        roots = {}
         for pid, row in local.items():
-            projects[aliases.get(pid, pid)] = {'name': row['name'], 'ids': []}
+            canonical = aliases.get(pid, pid)
+            projects[canonical] = {'name': row['name'], 'ids': []}
+            for root in row.get('rootPaths', []):
+                if key := project_root_key(root):
+                    roots.setdefault(key, set()).add(canonical)
         with closing(thread_database(self.home)) as conn:
             if conn.execute("select 1 from sqlite_master where type='table' and name='projects'").fetchone():
                 for pid, name in conn.execute('select id, name from projects order by id'):
                     projects[pid] = {'name': name, 'ids': []}
             cols = {r[1] for r in conn.execute('pragma table_info(threads)')}
-            field = 'project_id' if 'project_id' in cols else 'NULL'
-            rows = conn.execute(f'select id, {field} from threads order by id').fetchall()
-        for tid, pid in rows:
+            if {'project_id', 'path'} <= {r[1] for r in conn.execute('pragma table_info(project_roots)')}:
+                for pid, root in conn.execute('select project_id, path from project_roots'):
+                    if pid in projects and (key := project_root_key(root)):
+                        roots.setdefault(key, set()).add(pid)
+            fields = ', '.join(field if field in cols else 'NULL' for field in ('project_id', 'cwd', 'source', 'thread_source'))
+            rows = conn.execute(f'select id, {fields} from threads order by id').fetchall()
+        for tid, pid, cwd, source, kind in rows:
             if tid in projectless or hosts.get(tid, 'local') != 'local':
                 continue
             if tid in assignments:
@@ -347,15 +820,18 @@ class Store:
                 if assignment.get('projectKind') != 'local':
                     continue
                 pid = assignment.get('projectId')
-            elif pid is None and len(ordered_memberships.get(tid, ())) == 1:
-                # Legacy pinned chats may have only explicit sidebar membership.
-                pid = next(iter(ordered_memberships[tid]))
+            elif pid is None and tid in ordered_memberships:
+                members = ordered_memberships[tid]
+                if len(members) == 1:
+                    pid = next(iter(members))
+            elif pid is None and source == 'vscode' and kind in (None, 'user', 'agent_created_thread'):
+                pid = workspace_project(cwd, roots, self.home)
             pid = aliases.get(pid, pid)
             if pid in projects:
                 projects[pid]['ids'].append(tid)
         return projects
 
-    def add(self, value):
+    def add(self, value, *, pending=False):
         info = metadata(self.home, thread_id(value))
         tid = info['id']
         projects = self.projects()
@@ -370,6 +846,9 @@ class Store:
                         or read_json(path / 'bookmarks.json').get('thread_id') != tid):
                     raise ValueError('Архив отключённого чата не прошёл проверку; файлы сохранены.')
                 registry['chats'][tid] = {**parked, **info}
+                if pending:
+                    registry['chats'][tid].update(connection_pending=True, auto_restore=False,
+                        context_warning_enabled=False)
                 del registry['disconnected'][tid]
                 write_json(self.root / 'registry.json', registry)
                 return tid
@@ -377,25 +856,37 @@ class Store:
             path = self.archive_path(folder)
             if path.exists():
                 raise ValueError('Папка уже существует. Существующие файлы не перезаписаны.')
-            path.mkdir(parents=True)
-            atomic(path / 'memo.md', '')
-            atomic(path / 'notes.md', '')
-            write_json(path / 'bookmarks.json', {'thread_id': tid, 'offset': 0, 'entries': {}, 'warnings': []})
-            registry['chats'][tid] = {**info, 'folder': folder, 'selected': dict.fromkeys(KEYS, False),
-                'context_warning_enabled': False, 'context_warning_percent': 90,
-                'auto_restore': False, 'allow_compaction': False, 'unsafe_native_compaction': False, 'limit': 6000, 'preparation_threshold': None, 'added': now(), 'status': 'Не обновлён'}
-            write_json(self.root / 'registry.json', registry)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=path.parent, prefix='.connect-') as temp:
+                staged = Path(temp) / 'chat'
+                atomic(staged / 'memo.md', '')
+                atomic(staged / 'notes.md', '')
+                write_json(staged / 'bookmarks.json', {'thread_id': tid, 'offset': 0, 'entries': {}, 'warnings': []})
+                registry['chats'][tid] = {**info, 'folder': folder, 'connection_pending': pending,
+                    'selected': dict.fromkeys(KEYS, False), 'context_warning_enabled': False,
+                    'context_warning_percent': 90, 'auto_restore': False,
+                    'limit': 6000, 'preparation_threshold': None,
+                    'added': now(), 'status': 'Не обновлён'}
+                staged.rename(path)
+                try:
+                    write_json(self.root / 'registry.json', registry)
+                except BaseException:
+                    # Roll back only our new folder. Never discard concurrent edits.
+                    path.rename(self.root / ('.failed-connect-' + uuid.uuid4().hex))
+                    raise
         return tid
 
-    def update(self, tid, **changes):
+    def update(self, tid, *, _finish_connection=False, **changes):
         if thread_id(tid) in protected_threads(self.home):
             raise ValueError('Этот чат исключён локальными настройками защиты.')
         with lock(self.root):
             registry = self.registry()
             row = registry['chats'][thread_id(tid)]
-            if set(changes) - {'selected', 'auto_restore', 'allow_compaction', 'unsafe_native_compaction', 'limit', 'preparation_threshold', 'context_warning_enabled', 'context_warning_percent'}:
+            if row.get('connection_pending') and not _finish_connection:
+                raise ValueError('Подключение не завершено. Повторите добавление чата.')
+            if set(changes) - {'selected', 'auto_restore', 'limit', 'preparation_threshold', 'context_warning_enabled', 'context_warning_percent'}:
                 raise ValueError('Недопустимое изменение реестра.')
-            if any(type(changes[key]) is not bool for key in ('auto_restore', 'allow_compaction', 'unsafe_native_compaction', 'context_warning_enabled') if key in changes):
+            if any(type(changes[key]) is not bool for key in ('auto_restore', 'context_warning_enabled') if key in changes):
                 raise ValueError('Разрешение должно быть булевым.')
             if 'selected' in changes and (set(changes['selected']) != set(KEYS) or any(type(v) is not bool for v in changes['selected'].values())):
                 raise ValueError('Некорректный выбор документов.')
@@ -406,6 +897,10 @@ class Store:
             if 'context_warning_percent' in changes and (type(changes['context_warning_percent']) is not int or not 1 <= changes['context_warning_percent'] <= 100):
                 raise ValueError('Порог предупреждения: целое число от 1 до 100%.')
             row.update(changes)
+            if _finish_connection:
+                row.pop('connection_pending', None)
+                row.pop('allow_compaction', None)
+                row.pop('unsafe_native_compaction', None)
             write_json(self.root / 'registry.json', registry)
 
     def configure_context_warnings(self, values, enabled, percent):
@@ -416,7 +911,7 @@ class Store:
             raise ValueError('Нужен непустой список незащищённых чатов.')
         with lock(self.root):
             registry = self.registry()
-            if not set(ids) <= registry['chats'].keys():
+            if any(tid not in registry['chats'] or registry['chats'][tid].get('connection_pending') for tid in ids):
                 raise ValueError('Все чаты должны быть зарегистрированы.')
             for tid in ids:
                 registry['chats'][tid].update(context_warning_enabled=enabled, context_warning_percent=percent)
@@ -429,6 +924,7 @@ class Store:
         state_path = self.home / '.codex-global-state.json'
         state = read_json(state_path) if state_path.exists() else {}
         chats = {}
+        registered = self.registry()['chats']
         with closing(thread_database(self.home)) as conn:
             cols = {r[1] for r in conn.execute('pragma table_info(threads)')}
             title = "coalesce(nullif(name, ''), title)" if 'name' in cols else 'title'
@@ -445,15 +941,16 @@ class Store:
                     continue
                 if not name or not name.strip() or transcript_path(source) is None:
                     continue
-                chats[tid] = {'title': name, 'reason': 'защищён' if tid in protected else ''}
+                chats[tid] = {'title': name, 'reason': 'защищён' if tid in protected else '',
+                              'connected': tid in registered and not registered[tid].get('connection_pending', False)}
         grouped = {tid for row in projects.values() for tid in row['ids']}
         groups = [{'name': row['name'], 'ids': [tid for tid in row['ids'] if tid in chats]}
             for row in sorted(projects.values(), key=lambda row: row['name'].casefold())]
         groups.append({'name': 'Чаты вне проекта', 'ids': [tid for tid in chats if tid not in grouped]})
         return {'groups': groups, 'chats': chats}
 
-    def connect_selected(self, values, progress=None):
-        """Connect only the explicit confirmed selection; never dispatch compaction."""
+    def connect_selected(self, values, progress=None, *, new_only=False):
+        """Connect only the explicit confirmed selection."""
         ids = sorted({thread_id(value) for value in values})
         if progress:
             progress(0, len(ids), '', 'Подготовка списка')
@@ -476,13 +973,17 @@ class Store:
                 if not info['source'] or not Path(info['source']).is_file():
                     result['unavailable'].append(tid)
                     continue
-                if tid not in self.registry()['chats']:
-                    self.add(tid)
+                existing = self.registry()['chats'].get(tid)
+                if new_only and existing and not existing.get('connection_pending'):
+                    result.setdefault('existing', []).append(tid)
+                    continue
+                if existing is None:
+                    self.add(tid, pending=True)
                 if progress:
                     progress(index, len(ids), title, 'Обновление архива', tid)
                 self.sync(tid)
-                self.update(tid, selected=dict.fromkeys(KEYS, True), auto_restore=True,
-                    allow_compaction=False, unsafe_native_compaction=False, context_warning_enabled=True)
+                self.update(tid, _finish_connection=True, selected=dict.fromkeys(KEYS, True), auto_restore=True,
+                    context_warning_enabled=True)
                 result['connected'].append(tid)
                 if progress:
                     progress(index, len(ids), title, 'Подключён', tid)
@@ -556,84 +1057,170 @@ class Store:
             write_json(self.root / 'registry.json', registry)
         return sorted(ids)
 
+    def _storage_folder(self, tid):
+        row = self.connected_chats().get(tid)
+        if not row or tid in protected_threads(self.home):
+            raise ValueError('Нужен подключённый незащищённый чат.')
+        folder = self._folder(tid, row)
+        if read_json(folder / 'bookmarks.json').get('thread_id') != tid:
+            raise ValueError('Архив принадлежит другому чату.')
+        require_settled(folder)
+        return folder, row.get('source_sha256')
+
+    def _convert_storage_file(self, tid, name, pack):
+        folder, source_sha = self._storage_folder(tid)
+        source = folder / (name if pack else name + '.zst')
+        target = folder / (name + '.zst' if pack else name)
+        if not source.exists():
+            return 0, 0
+        if source.resolve() != source or not source.is_file() or target.is_symlink():
+            raise ValueError('Ожидается обычный файл в папке чата.')
+        signature = file_signature(source)
+        if pack and signature[3] < 1024 * 1024 and not target.exists():
+            return 0, 0
+        expected = source_sha if name == 'source.jsonl' else None
+        if name == 'source.jsonl' and not expected:
+            raise ValueError('Сначала завершите синхронизацию чата.')
+        with tempfile.TemporaryDirectory(prefix='.storage-', dir=self.root) as temporary:
+            staged = Path(temporary) / target.name
+            existing = file_signature(target) if target.exists() else None
+            if existing:
+                # A previous interruption may have left two complete versions.
+                identity = content_identity(source)
+                if (expected and identity[1] != expected) or identity != content_identity(target):
+                    raise ValueError('Версии архива различаются. Оба файла сохранены.')
+            else:
+                convert_archive(source, staged, expected)
+                if pack and staged.stat().st_size >= signature[3]:
+                    return 0, 0
+            with lock(self.root):
+                if (self._storage_folder(tid) != (folder, source_sha) or file_signature(source) != signature
+                        or (file_signature(target) if target.exists() else None) != existing):
+                    raise ValueError('Архив изменился. Повторите операцию.')
+                if not existing:
+                    os.replace(staged, target)
+                try:
+                    source.unlink()
+                except OSError:
+                    if not existing:
+                        target.unlink()
+                    raise
+                self._sync_signatures.pop(tid, None)
+                return signature[3], 0 if existing else target.stat().st_size
+
+    def archive_storage(self, values, action, progress=None, *, file='both'):
+        if file not in (*PACKABLE, 'both'):
+            raise ValueError('Выберите файл архива из списка.')
+        names = PACKABLE if file == 'both' else (file,)
+        if action not in ('pack', 'unpack'):
+            raise ValueError('Выберите упаковку или распаковку.')
+        ids = sorted({thread_id(value) for value in values})
+        if not ids:
+            raise ValueError('Выберите чаты для обработки.')
+        result = dict(action=action, files=0, bytes_before=0, bytes_after=0, errors=[])
+        for index, tid in enumerate(ids, 1):
+            if progress:
+                progress(index, len(ids), tid, 'Упаковка' if action == 'pack' else 'Распаковка')
+            for name in names:
+                try:
+                    before, after = self._convert_storage_file(tid, name, action == 'pack')
+                except (OSError, ValueError, KeyError) as error:
+                    result['errors'].append(f'{tid} / {name}: {error}')
+                    break
+                if before:
+                    result['files'] += 1
+                    result['bytes_before'] += before
+                    result['bytes_after'] += after
+        return result
+
     def sync(self, tid):
         tid = thread_id(tid)
-        if tid in protected_threads(self.home):
-            raise ValueError('Защищённый чат.')
         info = metadata(self.home, tid)
+        row = self.registry()['chats'][tid]
+        path = self._folder(tid, row)
+        if (path / APPEND_DIR).exists():
+            with lock(self.root), tempfile.TemporaryDirectory(prefix='.settle-', dir=self.root) as temporary:
+                registry = self.registry()
+                row = registry['chats'][tid]
+                path = self._folder(tid, row)
+                recover_append(path, tid, registry, Path(temporary))
+                self._sync_signatures.pop(tid, None)
         source = transcript_path(info['source'])
         if source is None:
             raise TranscriptUnavailable('Исходная переписка не найдена или недоступна.')
         info['source'] = str(source)
-        with lock(self.root):
-            registry = self.registry()
-            row = registry['chats'][tid]
-            path = self.folder(tid)
-            # Folder is stable across title renames; registry displays current actual title.
-            metadata_changed = row['title'] != info['title'] or row['source'] != info['source']
-            row['title'], row['source'] = info['title'], info['source']
-            source = Path(info['source'])
-            derived = ('source.jsonl', 'history.jsonl', 'history.md', 'compacted-view.json', 'observed.json', 'bookmarks.json')
-            signature = file_signature(source)
-            archive_signature = tuple(file_signature(path / name) if (path / name).is_file() else None for name in derived)
-            if self._sync_signatures.get(tid) == (signature, archive_signature):
-                if metadata_changed:
+        signature = file_signature(source)
+        before = archive_signature(path)
+        key = (signature, before, row.get('source_sha256'))
+        cached = self._sync_signatures.get(tid)
+        if cached and cached[0] == key:
+            if row['title'] != info['title'] or row['source'] != info['source']:
+                with lock(self.root):
+                    registry = self.registry()
+                    registry['chats'][tid].update(title=info['title'], source=info['source'])
                     write_json(self.root / 'registry.json', registry)
-                return row['status']
-            raw = read_transcript(source)
-            end, messages, views, obs = parse_source(raw, tid)
-            raw = raw[:end]
-            old = (path / 'source.jsonl').read_bytes() if (path / 'source.jsonl').exists() else b''
-            if not raw.startswith(old):
-                raise ValueError('Источник заменён или сокращён. Прежний архив сохранён; требуется ручная сверка.')
+            return row['status']
+
+        # Expensive decompression and validation must not block other chats' document saves.
+        with tempfile.TemporaryDirectory(prefix='.sync-', dir=self.root) as temp:
+            stage = Path(temp)
+            archived = archive_file(path, 'source.jsonl')
+            known = cached and cached[0][1:] == key[1:]
+            end, digest = stage_source(source, archived, stage, row.get('source_sha256'),
+                                       cached[2] if known else None)
             state = read_json(path / 'bookmarks.json')
             if state.get('thread_id') != tid or not 0 <= state.get('offset', -1) <= end:
                 raise ValueError('Несовместимое состояние закладок.')
-            for msg in messages:
-                if msg['source_offset'] < state['offset'] or not msg['bookmark_eligible']:
-                    continue
-                try:
-                    actions = marker_actions(msg['text'])
-                    if len(set(state['entries']) | {a[1] for a in actions}) > 100:
-                        raise ValueError('Лимит: 100 ID закладок, включая снятые.')
-                    for action, key, text in actions:
-                        state['entries'][key] = dict(active=action == 'set', text=text,
-                            author=msg['role'], timestamp=msg['timestamp'], source_offset=msg['source_offset'], message_id=msg['id'])
-                except ValueError as exc:
-                    state['warnings'].append({'offset': msg['source_offset'], 'error': str(exc)})
-            state['offset'] = end
-            # Idempotent regeneration: cursor committed last, replay is safe after interrupted write.
-            digest = hashlib.sha256(raw).hexdigest()
-            derived = ('history.jsonl', 'history.md', 'compacted-view.json', 'observed.json')
-            if digest != row.get('source_sha256') or not all((path / name).exists() for name in derived):
-                atomic(path / 'source.jsonl', raw)
-                atomic(path / 'history.jsonl', ''.join(json.dumps(m, ensure_ascii=False) + '\n' for m in messages))
-                header = ('# Доступная исходная переписка\n\nПорядок соответствует локальному JSONL. '
-                    'Это не текущий контекст модели. Недоступные сообщения не восстановлены; '
-                    'opaque reasoning не расшифровывается. Вложения — ссылки, без копирования файлов.\n\n')
-                atomic(path / 'history.md', header + ''.join(f"## {i+1}. {m['role']} | {m['timestamp']} | offset {m['source_offset']}\n\n{m['text']}\n\n" +
-                    ('Вложения: ' + json.dumps(m['attachments'], ensure_ascii=False) + '\n\n' if m['attachments'] else '') for i, m in enumerate(messages)))
-                write_json(path / 'compacted-view.json', views)
-                write_json(path / 'observed.json', obs[-1] if obs else {})
-            write_json(path / 'bookmarks.json', state)
-            row['status'] = f'{len(messages)} сообщений; {len(views)} записей сжатия; {len(state["warnings"])} предупреждений'
-            row['synced'] = now()
-            row['source_sha256'] = digest
-            write_json(self.root / 'registry.json', registry)
-            # Never cache a source that changed while its snapshot was read.
-            if file_signature(source) == signature:
-                self._sync_signatures[tid] = (signature, tuple(file_signature(path / name) for name in
-                    ('source.jsonl', 'history.jsonl', 'history.md', 'compacted-view.json', 'observed.json', 'bookmarks.json')))
-        return row['status']
+            rebuild = (digest != row.get('source_sha256') or None in before or state['offset'] != end
+                       or (stage / archived.name).is_file())
+            counts = cached[1] if known else None
+            if rebuild:
+                raw_path = stage / archived.name if (stage / archived.name).exists() else archived
+                previous = None
+                if counts and before[0] and (stage / 'added').is_file() and state['offset'] == end - (stage / 'added').stat().st_size:
+                    previous = (path, *counts)
+                counts = stage_history(raw_path, stage, tid, state, previous)
+                view = stage / 'compacted-view.json'
+                packed_view = path / 'compacted-view.json.zst'
+                if packed_view.is_file() and view.is_file():
+                    convert_archive(view, stage / packed_view.name)
+                    view.unlink()
+                status = f'{counts[0]} сообщений; {counts[1]} записей сжатия; {len(state["warnings"])} предупреждений'
+            with lock(self.root):
+                registry = self.registry()
+                current = registry['chats'].get(tid)
+                if (not current or self._folder(tid, current) != path or archive_signature(path) != before
+                        or current.get('source_sha256') != row.get('source_sha256')):
+                    raise ValueError('Архив изменился во время синхронизации. Повторите обновление.')
+                latest = metadata(self.home, tid)
+                after = file_signature(source)
+                if (latest['source'] != str(source) or after[:3] != signature[:3] or after[3] < signature[3]
+                        or (after[3] == signature[3] and after != signature)):
+                    raise ValueError('Переписка изменилась во время синхронизации. Повторите обновление.')
+                if rebuild:
+                    current.update(status=status, synced=now(), source_sha256=digest,
+                                   title=latest['title'], source=str(source))
+                    require_settled(path)
+                    if (stage / 'added').is_file() and (stage / 'added').stat().st_size:
+                        publish_append(stage, path, registry, tid, row.get('source_sha256'))
+                    else:
+                        publish_archive(stage, path, registry)
+                elif current['title'] != latest['title'] or current['source'] != str(source):
+                    current.update(title=latest['title'], source=str(source))
+                    write_json(self.root / 'registry.json', registry)
+                if after == signature:
+                    self._sync_signatures[tid] = ((signature, archive_signature(path), digest), counts, end)
+                return current['status']
 
     def search(self, tid, query, limit=30):
         if not query.strip():
             return []
+        query = query.casefold()
         found = []
-        with (self.folder(tid) / 'history.jsonl').open(encoding='utf-8') as f:
+        with committed_view(self, tid, 'history.jsonl') as f:
             for line in f:
                 obj = json.loads(line)
-                if query.casefold() in obj['text'].casefold():
+                if query in obj['text'].casefold():
                     found.append(obj)
                     if len(found) >= limit:
                         break
@@ -644,18 +1231,30 @@ class Store:
         row = self.registry()['chats'][tid]
         folder = self.folder(tid)
         candidates = []
-        state = read_json(folder / 'bookmarks.json')
+        with committed_view(self, tid, 'bookmarks.json') as bookmarks:
+            state = json.load(bookmarks)
         if state.get('thread_id') != tid:
             raise ValueError('Закладки другого чата.')
         if row['selected']['history']:
             for key, item in sorted(state['entries'].items(), key=lambda kv: kv[1]['source_offset'], reverse=True):
                 if item['active']:
                     candidates.append(dict(kind='verbatim_bookmark', key=key, **item))
+            if retrieved:
+                retrieved = list(retrieved)
+                pending = {msg['source_offset']: msg for msg in retrieved}
+                if any(pending[msg['source_offset']] != msg for msg in retrieved):
+                    raise ValueError('Противоречивые результаты поиска.')
+                with committed_view(self, tid, 'history.jsonl') as f:
+                    for line in f:
+                        item = json.loads(line)
+                        offset = item['source_offset']
+                        if pending.get(offset) == item:
+                            del pending[offset]
+                            if not pending:
+                                break
+                if pending:
+                    raise ValueError('Результат поиска не принадлежит выбранному чату.')
             for msg in retrieved or []:
-                # Reject any supplied result not exactly present in this thread's archive.
-                with (folder / 'history.jsonl').open(encoding='utf-8') as f:
-                    if not any(json.loads(line) == msg for line in f):
-                        raise ValueError('Результат поиска не принадлежит выбранному чату.')
                 candidates.append(dict(kind='retrieved_message', author=msg['role'], timestamp=msg['timestamp'],
                     text=msg['text'], source_offset=msg['source_offset'], message_id=msg['id']))
         for key in ('memo', 'notes'):
@@ -695,6 +1294,7 @@ class Store:
     def unpin(self, tid, key):
         with lock(self.root):
             path = self.folder(tid) / 'bookmarks.json'
+            require_settled(path.parent)
             state = read_json(path)
             state['entries'][key]['active'] = False
             write_json(path, state)
@@ -704,6 +1304,7 @@ class Store:
             raise ValueError('Некорректный ID / пустой или слишком большой фрагмент.')
         with lock(self.root):
             folder = self.folder(tid)
+            require_settled(folder)
             with (folder / 'history.jsonl').open(encoding='utf-8') as f:
                 if not any(json.loads(line) == message for line in f):
                     raise ValueError('Сообщение не принадлежит выбранному чату.')

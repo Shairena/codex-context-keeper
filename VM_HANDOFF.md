@@ -7,13 +7,13 @@ Use `LINUX.md` and report each acceptance category truthfully.
 1. Confirm `/etc/os-release`, `uname -m`, current Unix user, Python version,
    accessible desktop session, Codex CLI executable and Codex home. Work in a
    separate writable directory. Do not modify unrelated projects or VMs.
-2. Obtain the matching Linux release asset and verify its published SHA-256.
+2. Build the Linux helper from the same revision using LINUX.md.
    Do not run the Windows EXEs or transfer Windows user state/archives.
 3. Inspect/run the Linux installer preflight. Install missing Debian dependencies
    through the user's normal admin mechanism, not by changing security settings.
 4. Run `python3 install_linux.py --register-mcp --verify-gui` as the same user as
    Codex. Keep the private config backup and existing archives.
-5. Confirm seven tools/version0.3.8 in the isolated stdio check, then verify those
+5. Confirm ten tools and the version from version.py in the isolated stdio check, then verify those
    tools are actually callable in this chat after MCP reload. Do not mistake a
    successful separate process for a refreshed active-chat tool binding.
 6. Register only the chat ID explicitly selected by the user. Read its live

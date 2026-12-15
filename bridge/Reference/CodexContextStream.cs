@@ -1,3 +1,5 @@
+// Adapted for Context Keeper from WSSAWER (see ../REFERENCE-LICENSE.txt).
+// Keeper removes the compaction and message submission methods.
 using System.Buffers.Binary;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -49,71 +51,6 @@ internal sealed class CodexContextStream : IAsyncDisposable
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         { throw new TimeoutException("Timed out reading the target chat's live Desktop context."); }
-    }
-
-    public async Task<CodexContextSnapshot> CompactAsync(long threshold, TimeSpan timeoutDuration, CancellationToken token)
-    {
-        var before = await ReadAsync(token);
-        if (before.Status == "active") return before; // Caller waits for idle; no compact RPC was issued.
-        if (!before.Idle) throw new InvalidOperationException("The target chat's idle state is unavailable; compaction was not started.");
-        if (before.UsedTokens is null) return before; // Optional metric disappeared: no compact RPC is needed.
-        if (before.UsedTokens < threshold) return before;
-        var existing = before.Compactions.Select(item => item.ItemId).ToHashSet(StringComparer.Ordinal);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(timeoutDuration);
-        try
-        {
-            // This Desktop handler forwards thread/compact/start to its own live App Server.
-            var accepted = await RequestAsync("thread-follower-compact-thread", new { conversationId = threadId }, 1, ownerId, timeout.Token);
-            if (accepted["handledByClientId"]?.GetValue<string>() != ownerId || accepted["result"]?["ok"]?.GetValue<bool>() != true)
-                throw new InvalidOperationException("Desktop did not accept compaction on the identified owner.");
-            while (true)
-            {
-                var current = Snapshot();
-                var newItems = current.Compactions.Where(item => !existing.Contains(item.ItemId)).ToArray();
-                var failure = newItems.FirstOrDefault(item => item.TurnStatus is "failed" or "interrupted" || item.Error is not null);
-                if (failure is not null) throw new InvalidOperationException("Compaction failed: " + (failure.Error ?? failure.TurnStatus));
-                if (newItems.Any(item => item.ItemCompleted && item.TurnStatus == "completed") && current.Idle)
-                    return current;
-                var message = await ReadFrameAsync(timeout.Token);
-                _ = AcceptState(message);
-                await RejectDiscoveryAsync(message, timeout.Token);
-            }
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new TimeoutException("Desktop accepted compaction, but its completed item, completed turn and idle state were not confirmed before timeout."); }
-    }
-
-    public async Task<string?> StartUserTurnAsync(string prompt, CancellationToken token,
-        Func<CodexContextSnapshot, bool>? guard = null, Action? beforeSend = null)
-    {
-        if (string.IsNullOrWhiteSpace(prompt)) throw new ArgumentException("A user turn requires input text.", nameof(prompt));
-        var before = await ReadAsync(token);
-        if (!before.Idle || guard?.Invoke(before) == false) return null;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        try
-        {
-            // Desktop's owner prepares current workspace/model/permission settings and calls
-            // its own thread's turn/start. No delegation envelope, separate CLI or overrides.
-            // Local start-turn requests use version 2 (no outer hostId), independently of
-            // discovery/compact version 1 and the context snapshot's version 11.
-            beforeSend?.Invoke();
-            var accepted = await RequestAsync("thread-follower-start-turn", new
-            {
-                conversationId = threadId,
-                turnStart = new {
-                    request = new { threadId, input = new[] { new { type = "text", text = prompt, text_elements = Array.Empty<object>() } } },
-                    context = new { inheritThreadSettings = true }
-                }
-            }, 2, ownerId, timeout.Token);
-            var turnId = accepted["result"]?["result"]?["turn"]?["id"]?.GetValue<string>();
-            if (accepted["handledByClientId"]?.GetValue<string>() != ownerId || string.IsNullOrWhiteSpace(turnId))
-                throw new InvalidOperationException("Desktop did not confirm a user turn on the identified owner.");
-            return turnId;
-        }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
-        { throw new TimeoutException("Native user-turn acceptance was not confirmed. Do not resend blindly."); }
     }
 
     private CodexContextSnapshot Snapshot() => state is null
