@@ -13,3 +13,10 @@ bridge/obj/
 context-keeper-protected-threads.json
 *.dpapi
 *.sqlite*
+
+# Local checks stay outside the distribution.
+/tests/
+/public_tests/
+/test_*.py
+/smoke.py
+/smoke_check.py
